@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "私信引用回复助手",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "抖音 / B站 / 小红书 网页版私信逐条引用回复：悬停出现“引用”按钮，发送后视口停在原地不跳底。开发中，批量发送有已知问题。",
   "permissions": ["scripting"],
   "host_permissions": [

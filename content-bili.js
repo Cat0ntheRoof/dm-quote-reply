@@ -1021,7 +1021,7 @@
     const editor = findEditor();
     const btn = findSendBtn();
     return {
-      version: '0.8.0',
+      version: '0.8.1',
       platform: 'bili',
       url: location.href,
       chatTitle: getChatTitle(),
@@ -1071,6 +1071,12 @@
     // 让后台在页面主环境里装上滚动守卫（位置保持期间拦截页面自己的滚动调用）
     if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
       chrome.runtime.sendMessage({ type: 'dqr-init' }, () => { void chrome.runtime.lastError; });
+    }
+    // 点工具栏图标开关面板
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener((msg) => {
+        if (msg && msg.type === 'dqr-toggle') togglePanel();
+      });
     }
     log('已加载：鼠标移到消息上会出现"引用"按钮');
   }

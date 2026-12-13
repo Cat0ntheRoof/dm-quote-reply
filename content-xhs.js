@@ -1,5 +1,7 @@
 /* 私信引用回复助手 · 小红书私信 —— 内容脚本
- * 小红书网页版私信没有原生引用回复，所以"引用"是把引用内容写进回复文本：
+ * 小红书网页版私信有原生引用（在旧消息上选择"引用"），所以这里跟抖音一样：
+ *   点「引用」= 替你触发官方引用，回复正文里只写你自己写的字，不塞任何引用文字。
+ * 只有在找不到官方引用入口、且你勾选了"改用文本引用"时，才退回文本引用：
  *   「引用 对方昵称：被引用的内容」
  *
  *   你的回复
@@ -14,6 +16,8 @@
  *   输入框      #jarvis-reply-textarea / textarea.reply-textarea（Vue 受控）
  *   发送按钮    .send_btn / button.d-button
  *   会话列表    .sx-contact-item（要排除，不能当成消息）
+ * 官方引用的入口（悬停操作条还是右键菜单）没有实测数据，所以两种都试，
+ * 靠"输入区出现了引用预览"判断是否成功，失败时把候选文案写进诊断。
  * 主站消息中心的类名可能不同，所以同样保留"按结构找"的兜底。 */
 (function () {
   'use strict';
@@ -55,18 +59,25 @@
     ],
     // 排除左侧会话列表：它们也带 .content 之类的类名，容易被误当成消息
     notMessage: ['.sx-contact-item', '.chat-list-box', '[class*="contact-item"]', '[class*="session-item" i]'],
+    // 官方引用入口的文案：悬停操作条或右键菜单里长这样的就是它
+    quoteWords: ['引用', '回复'],
     maxLen: 1000,          // 小红书私信单条字数上限未确认，先按 1000 兜底
   };
   const CFG = {
     minGapMs: 2500,
     maxGapMs: 5000,
     autoLoad: true,
+    textQuoteFallback: false,   // 找不到官方引用时是否退回"文本引用"（默认关）
     storeKey: 'dqr-xhs-config-v1',
     bottomThreshold: 80,     // 距底部小于这个像素数就不需要保持位置
     holdAfterSendMs: 6000,   // 检测到新消息后继续锁定这么久
     holdMaxMs: 180000,       // 单次锁定最长时长
   };
-  const state = { mounted: false, hoverBox: null, hoverTimer: 0, rows: [], sending: false, stop: false };
+  const state = {
+    mounted: false, hoverBox: null, hoverTimer: 0, rows: [], sending: false, stop: false,
+    autoPinOff: false,       // 批量发送期间不响应"官方引用"的自动锁定，位置由批量流程统一管理
+    diag: { tests: [] },     // 每次尝试触发官方引用的记录
+  };
 
   let hoverBtn = null;
   let launcher = null;
@@ -97,11 +108,17 @@
       if (Number.isFinite(saved.minGapMs)) CFG.minGapMs = saved.minGapMs;
       if (Number.isFinite(saved.maxGapMs)) CFG.maxGapMs = saved.maxGapMs;
       if (typeof saved.autoLoad === 'boolean') CFG.autoLoad = saved.autoLoad;
+      if (typeof saved.textQuoteFallback === 'boolean') CFG.textQuoteFallback = saved.textQuoteFallback;
     } catch (e) { /* 忽略 */ }
   }
   function saveConfig() {
     try {
-      localStorage.setItem(CFG.storeKey, JSON.stringify({ minGapMs: CFG.minGapMs, maxGapMs: CFG.maxGapMs, autoLoad: CFG.autoLoad }));
+      localStorage.setItem(CFG.storeKey, JSON.stringify({
+        minGapMs: CFG.minGapMs,
+        maxGapMs: CFG.maxGapMs,
+        autoLoad: CFG.autoLoad,
+        textQuoteFallback: CFG.textQuoteFallback,
+      }));
     } catch (e) { /* 忽略 */ }
   }
 
@@ -472,6 +489,145 @@
     return added;
   }
 
+  /* ---------------- 官方引用：替你点页面自己的"引用" ----------------
+   * 入口可能是悬停后出现的操作条，也可能是右键菜单，两种都试。
+   * 判定成功的依据是"输入区出现了引用预览"，不是"点到了某个元素"，
+   * 所以即使入口文案变了，只要预览出现就算成功；点不到时把候选文案留给诊断。 */
+  const OUR_UI = '#dqr-panel, #dqr-hover-btn, #dqr-jump-btn, #dqr-launcher';
+  function inOurUi(el) {
+    return !!(el && el.closest && el.closest(OUR_UI));
+  }
+  function actionText(el) {
+    const t = clean(el.innerText || el.textContent);
+    if (t) return t;
+    return clean(el.getAttribute('title') || el.getAttribute('aria-label') || '');
+  }
+  // 输入区的引用预览：类名带 quote / ref / reply 的元素（排除消息行和我们自己的界面）
+  function quotePreviewSnapshot() {
+    const hints = Array.from(document.querySelectorAll('[class*="quote" i], [class*="Quote"], [class*="ref" i], [class*="reply" i]'))
+      .filter((n) => !inOurUi(n) && !boxOf(n));
+    return {
+      count: hints.length,
+      classes: Array.from(new Set(hints.map(classOf))).slice(0, 30),
+    };
+  }
+  function inputArea() {
+    let el = findEditor();
+    for (let i = 0; i < 5 && el && el.parentElement; i++) el = el.parentElement;
+    return el;
+  }
+  function quoteEntered(before, box) {
+    const after = quotePreviewSnapshot();
+    if (after.count > before.count) return true;
+    const probe = clean(getBoxText(box)).replace(/\s+/g, '').slice(0, 8);
+    const area = inputArea();
+    if (probe && area && (area.innerText || '').replace(/\s+/g, '').includes(probe)) return true;
+    return false;
+  }
+  function hoverRow(box) {
+    const target = q(P.content, box) || box;
+    const r = target.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    ['mouseenter', 'mouseover', 'mousemove'].forEach((type) => {
+      try { target.dispatchEvent(new MouseEvent(type, opts)); } catch (e) { /* 忽略 */ }
+    });
+  }
+  function openContextMenu(box) {
+    const target = q(P.content, box) || box;
+    const r = target.getBoundingClientRect();
+    const opts = {
+      bubbles: true, cancelable: true, view: window,
+      button: 2, buttons: 2,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+    };
+    target.dispatchEvent(new MouseEvent('mousedown', opts));
+    target.dispatchEvent(new MouseEvent('contextmenu', opts));
+    target.dispatchEvent(new MouseEvent('mouseup', opts));
+  }
+  function closeMenu() {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 1, clientY: 1 }));
+  }
+  function clickEl(el) {
+    const r = el.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    ['mousedown', 'mouseup', 'click'].forEach((type) => {
+      try { el.dispatchEvent(new MouseEvent(type, opts)); } catch (e) { /* 忽略 */ }
+    });
+    try { el.click(); } catch (e) { /* 忽略 */ }
+  }
+  // 触发前先记下页面上已有的同名按钮，之后只认新出现的，避免点到页面上常驻的"回复"按钮
+  function snapshotActions() {
+    return new Set(Array.from(document.querySelectorAll('div, span, li, button, a'))
+      .filter((el) => !inOurUi(el) && isVisible(el) && P.quoteWords.indexOf(actionText(el)) !== -1));
+  }
+  function findQuoteAction(root, skip) {
+    let best = null;
+    let bestArea = Infinity;
+    Array.from((root || document).querySelectorAll('div, span, li, button, a')).forEach((el) => {
+      if (inOurUi(el)) return;
+      if (skip && skip.has(el)) return;
+      if (P.quoteWords.indexOf(actionText(el)) === -1) return;
+      if (!isVisible(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 320 || r.height > 80) return;
+      const area = r.width * r.height;
+      if (area < bestArea) { best = el; bestArea = area; }
+    });
+    return best;
+  }
+  async function waitForQuoteAction(skip, timeout) {
+    const end = Date.now() + (timeout || 1500);
+    while (Date.now() < end) {
+      const el = findQuoteAction(document, skip);
+      if (el) return el;
+      await sleep(60);
+    }
+    return null;
+  }
+  // 诊断用：页面上短文案的可见元素（菜单项一般都在里面）
+  function listActionTexts() {
+    const out = new Set();
+    Array.from(document.querySelectorAll('div, span, li, button, a')).forEach((el) => {
+      if (inOurUi(el)) return;
+      if (closestIn(el, P.msgSelectors)) return;
+      const t = clean(el.innerText || el.textContent);
+      if (!t || t.length > 8) return;
+      if (!isVisible(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 260 || r.height > 60) return;
+      out.add(t);
+    });
+    return Array.from(out).slice(0, 40);
+  }
+  async function quoteNative(box) {
+    const before = quotePreviewSnapshot();
+    const skip = snapshotActions();
+    // 1) 悬停后出现的操作条
+    hoverRow(box);
+    await sleep(200);
+    let item = findQuoteAction(box, skip) || findQuoteAction(document, skip);
+    if (item) {
+      clickEl(item);
+      await sleep(300);
+      if (quoteEntered(before, box)) return { ok: true, how: 'hover' };
+      skip.add(item);
+    }
+    // 2) 右键菜单
+    openContextMenu(box);
+    const menuItem = await waitForQuoteAction(skip, 1500);
+    const texts = listActionTexts();
+    if (!menuItem) {
+      closeMenu();
+      return { ok: false, reason: 'menu', texts };
+    }
+    clickEl(menuItem);
+    await sleep(320);
+    const ok = quoteEntered(before, box);
+    if (!ok) closeMenu();
+    return ok ? { ok: true, how: 'menu' } : { ok: false, reason: 'no-preview', texts };
+  }
+
   /* ---------------- 引用与发送 ---------------- */
   function quoteLine(info) {
     const raw = info.text || '[非文本消息]';
@@ -793,11 +949,37 @@
     if (to && (to === hoverBtn || state.hoverBox.contains(to))) return;
     scheduleHideHover();
   }
-  function doQuote(box) {
+  // 点「引用」：先替你触发官方引用；只有勾了"改用文本引用"且官方入口没找到时才退回文本引用
+  async function doQuote(box) {
     pinStart(box);
-    const res = insertQuote({ sender: getSender(box), text: stripTime(getBoxText(box)) });
-    log(res.ok ? '已把引用内容写进输入框，接着写回复即可' : '没有找到输入框');
-    return res;
+    const res = await quoteNative(box);
+    state.diag.tests.push({
+      time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      ok: res.ok,
+      how: res.how || '',
+      reason: res.reason || '',
+      texts: res.texts || [],
+      preview: quotePreviewSnapshot(),
+      held: PIN.active,
+    });
+    if (state.diag.tests.length > 10) state.diag.tests.shift();
+    if (res.ok) {
+      const editor = findEditor();
+      if (editor) {
+        editor.focus();
+        placeCaretEnd(editor);
+      }
+      log('已进入官方引用回复，直接输入即可');
+      return res;
+    }
+    if (!CFG.textQuoteFallback) {
+      const hint = (res.texts || []).slice(0, 8).join(' / ') || '空';
+      log(`没找到官方"引用"入口（页面上的候选文案：${hint}）。可点"复制诊断"发我，或在面板勾选"改用文本引用"`);
+      return res;
+    }
+    const fb = insertQuote({ sender: getSender(box), text: stripTime(getBoxText(box)) });
+    log(fb.ok ? '没找到官方引用，已改用文本引用（引用内容写进了正文）' : '没有找到输入框');
+    return fb;
   }
 
   /* ---------------- 界面 ---------------- */
@@ -866,10 +1048,11 @@
         <button type="button" id="dqr-refresh" class="dqr-btn dqr-btn-ghost">刷新</button>
         <button type="button" id="dqr-older" class="dqr-btn dqr-btn-ghost">加载更早</button>
         <button type="button" id="dqr-load-stop" class="dqr-btn dqr-btn-ghost" disabled>停止加载</button>
+        <label class="dqr-check" title="官方引用入口找不到时，才把引用内容写进正文"><input type="checkbox" id="dqr-text-quote"><span>找不到官方引用时改用文本引用</span></label>
       </div>
       <div id="dqr-list"></div>
       <div class="dqr-foot">
-        <div id="dqr-status">小红书没有原生引用，引用内容会写进回复文本；每条都要你自己填写。</div>
+        <div id="dqr-status">小红书有原生引用：点"引用"会替你触发官方引用，正文只写你自己写的字。</div>
         <div class="dqr-foot-btns">
           <button type="button" id="dqr-test" class="dqr-btn dqr-btn-text">测试引用</button>
           <button type="button" id="dqr-diag" class="dqr-btn dqr-btn-text">复制诊断</button>
@@ -894,6 +1077,11 @@
     $('dqr-auto-load').checked = CFG.autoLoad;
     $('dqr-auto-load').addEventListener('change', () => {
       CFG.autoLoad = $('dqr-auto-load').checked;
+      saveConfig();
+    });
+    $('dqr-text-quote').checked = CFG.textQuoteFallback;
+    $('dqr-text-quote').addEventListener('change', () => {
+      CFG.textQuoteFallback = $('dqr-text-quote').checked;
       saveConfig();
     });
     $('dqr-gap-min').value = Math.round(CFG.minGapMs / 1000);
@@ -932,7 +1120,8 @@
     cleared: '已提交（输入框已清空，未确认到新消息）',
     unverified: '已点击发送，但没有确认到新消息',
     'fail:notfound': '这条消息没在页面上找到',
-    'fail:long': `引用加回复超过 ${P.maxLen} 字`,
+    'fail:quote': '没找到官方"引用"入口，这条没发',
+    'fail:long': `回复超过 ${P.maxLen} 字`,
     'fail:editor': '没有找到输入框',
     'fail:send': '没有找到输入框或发送按钮',
   };
@@ -1058,6 +1247,7 @@
     }
     state.sending = true;
     state.stop = false;
+    state.autoPinOff = true;      // 批量期间位置由这里统一管理，不响应"官方引用"的自动锁定
     const sendBtn = document.getElementById('dqr-send');
     const stopBtn = document.getElementById('dqr-stop');
     sendBtn.disabled = true;
@@ -1078,10 +1268,21 @@
         setRowStatus(row, 'fail:notfound');
         continue;
       }
-      const body = `${quoteWithBreak(row.item)}${clean(row.reply)}`;
-      if (body.length > P.maxLen) {
+      const reply = clean(row.reply);
+      if (reply.length > P.maxLen) {
         setRowStatus(row, 'fail:long');
         continue;
+      }
+      // 先替你触发官方引用，正文里只写回复本身
+      const quoted = await quoteNative(row.item.box);
+      let body = reply;
+      if (!quoted.ok) {
+        if (!CFG.textQuoteFallback) {
+          setRowStatus(row, 'fail:quote');
+          log(`第 ${i + 1} 条没找到官方"引用"入口，已跳过（不发送）`);
+          continue;
+        }
+        body = `${quoteWithBreak(row.item)}${reply}`;
       }
       if (!writeText(body)) {
         setRowStatus(row, 'fail:editor');
@@ -1101,6 +1302,7 @@
     }
 
     state.sending = false;
+    state.autoPinOff = false;
     sendBtn.disabled = false;
     stopBtn.disabled = true;
     if (allHere) {
@@ -1115,21 +1317,21 @@
   }
 
   /* ---------------- 诊断 ---------------- */
-  function testQuote() {
+  async function testQuote() {
     const box = getBoxes().find((b) => !isMine(b)) || getBoxes()[0];
     if (!box) {
       log('当前页面没有消息，无法测试');
       return;
     }
-    const res = doQuote(box);
-    log(res.ok ? '测试：引用内容已写入输入框（不会自动发送，可以删掉）' : '测试：没有找到输入框');
+    await doQuote(box);
+    log('测试：只触发引用，不会自动发送；引用预览可以直接删掉');
   }
   function collectDiag() {
     const boxes = getBoxes();
     const editor = findEditor();
     const btn = findSendBtn();
     return {
-      version: '0.8.0',
+      version: '0.8.1',
       platform: 'xhs',
       url: location.href,
       chatTitle: getChatTitle(),
@@ -1142,6 +1344,14 @@
         scrollers: scrollerCandidates().map((c) => ({ cls: c.cls, overflowY: c.overflowY, range: Math.round(c.range), top: Math.round(c.top) })),
       },
       pin: { active: PIN.active, log: PIN.log.slice(-40) },
+      // 官方引用：每次尝试的记录（怎么触发的、有没有出现引用预览、页面上有哪些候选文案）
+      quote: {
+        words: P.quoteWords,
+        fallbackText: CFG.textQuoteFallback,
+        preview: quotePreviewSnapshot(),
+        actionsNow: listActionTexts(),
+        tests: state.diag.tests.slice(-10),
+      },
       collect: { count: COLLECT.items.length, keyBroken: COLLECT.keyBroken, atTop: COLLECT.atTop, sampleKey: COLLECT.items.length ? COLLECT.items[COLLECT.items.length - 1].key : '' },
       sampleMessageClasses: boxes.slice(0, 3).map((b) => classOf(b)),
       sampleDirections: boxes.slice(0, 5).map((b) => (isMine(b) ? 'me' : 'other')),
@@ -1198,9 +1408,42 @@
     document.addEventListener('mouseover', onMouseOver, true);
     document.addEventListener('mouseout', onMouseOut, true);
     new MutationObserver(onDomChange).observe(document.body, { childList: true, subtree: true });
+
+    // 你自己用官方"引用"（右键菜单或悬停操作条）时，同样锁定位置
+    let ctxBox = null;
+    let ctxAt = 0;
+    let downBox = null;
+    document.addEventListener('contextmenu', (e) => {
+      const box = boxOf(e.target);
+      if (box) { ctxBox = box; ctxAt = Date.now(); }
+    }, true);
+    document.addEventListener('pointerdown', (e) => {
+      downBox = boxOf(e.target);
+    }, true);
+    document.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;                 // 脚本自己触发的引用已经单独锁过
+      if (state.autoPinOff) return;             // 批量发送期间位置由批量流程统一管理
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const hit = t.closest('div, span, li, button, a');
+      if (!hit || inOurUi(hit)) return;
+      if (P.quoteWords.indexOf(actionText(hit)) === -1) return;
+      const box = ctxBox && ctxBox.isConnected && Date.now() - ctxAt < 5000 ? ctxBox : downBox;
+      if (box && box.isConnected) {
+        pinStart(box);
+        log('检测到官方"引用"，已锁定位置');
+      }
+    }, true);
+
     // 让后台在页面主环境里装上滚动守卫（位置保持期间拦截页面自己的滚动调用）
     if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
       chrome.runtime.sendMessage({ type: 'dqr-init' }, () => { void chrome.runtime.lastError; });
+    }
+    // 点工具栏图标开关面板
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener((msg) => {
+        if (msg && msg.type === 'dqr-toggle') togglePanel();
+      });
     }
     log('已加载：鼠标移到消息上会出现"引用"按钮');
   }

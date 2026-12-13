@@ -1072,7 +1072,7 @@ async function runBatch() {
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.8.0',
+      version: '0.8.1',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {
