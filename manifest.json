@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "原地引用回复 · 抖音 / B站私信",
+  "version": "0.7.1",
+  "description": "网页版私信逐条引用回复：悬停出现“引用”按钮，发送后视口停在原地不跳底。支持抖音、B站（开发中）。",
+  "permissions": ["scripting"],
+  "host_permissions": ["https://www.douyin.com/*", "https://message.bilibili.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "逐条引用回复"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.douyin.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://message.bilibili.com/*"],
+      "js": ["content-bili.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+# 系统 / 编辑器
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# 临时与调试产物
+*.tmp.js
+*.log
+diag*.json
+ui-preview*
+node_modules/
+
+# 打包产物
+*.zip
+*.crx
+*.pem
