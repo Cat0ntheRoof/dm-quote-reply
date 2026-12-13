@@ -1,4 +1,4 @@
-/* 原地引用回复 · 抖音私信 —— 注入页面的界面样式，配色与圆角对齐抖音网页版 */
+/* 私信引用回复助手 —— 注入页面的界面样式，默认配色对齐抖音网页版，B 站 / 小红书通过主题类覆盖 */
 #dqr-hover-btn, #dqr-jump-btn, #dqr-launcher, #dqr-panel {
   --dqr-text: #161823;
   --dqr-text-2: #5c5e66;
@@ -179,4 +179,12 @@
   --dqr-brand-hover: #fc8bab;
   --dqr-brand-soft: rgba(251, 114, 153, .14);
   --dqr-brand-glow: rgba(251, 114, 153, .22);
+}
+
+/* 小红书：主色换成小红书红 */
+#dqr-hover-btn.dqr-xhs, #dqr-jump-btn.dqr-xhs, #dqr-launcher.dqr-xhs, #dqr-panel.dqr-xhs {
+  --dqr-brand: #ff2442;
+  --dqr-brand-hover: #f01c38;
+  --dqr-brand-soft: rgba(255, 36, 66, .12);
+  --dqr-brand-glow: rgba(255, 36, 66, .20);
 }
