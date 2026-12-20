@@ -20,10 +20,9 @@
   };
 
   const CFG = {
-    minGapMs: 2500,          // 逐条发送时两条之间的最短间隔
-    maxGapMs: 5000,          // 逐条发送时两条之间的最长间隔
+    hoverQuote: true,        // 悬停消息时显示「引用」胶囊
+    keepPosition: true,      // 引用/回复后把视口停在原地，不自动滚到底部
     bottomThreshold: 80,     // 距底部小于这个像素数就不需要保持位置
-    autoLoad: true,          // 打开面板时自动加载更早的消息
     holdAfterSendMs: 6000,   // 检测到新消息后继续锁定这么久
     holdMaxMs: 180000,       // 单次锁定最长时长
     reactionEnabled: true,   // 引用时顺便给被引用的消息点一个表情回应
@@ -36,11 +35,7 @@
     mounted: false,
     hoverBox: null,
     hoverTimer: 0,
-    rows: [],
-    sending: false,
-    stop: false,
     autoPinOff: false,
-    batchLog: [],
     diag: { tests: [] },
   };
 
@@ -51,14 +46,13 @@
 
   /* ---------------- 基础工具 ---------------- */
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const randInt = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const logs = [];
   function log(msg) {
     const line = `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${msg}`;
     logs.push(line);
     if (logs.length > 80) logs.shift();
-    console.log('[原地引用]', msg);
+    console.log('[私信引用回复]', msg);
     const el = document.getElementById('dqr-status');
     if (el) el.textContent = msg;
   }
@@ -66,9 +60,8 @@
   function loadConfig() {
     try {
       const saved = JSON.parse(localStorage.getItem(CFG.storeKey) || '{}');
-      if (Number.isFinite(saved.minGapMs)) CFG.minGapMs = saved.minGapMs;
-      if (Number.isFinite(saved.maxGapMs)) CFG.maxGapMs = saved.maxGapMs;
-      if (typeof saved.autoLoad === 'boolean') CFG.autoLoad = saved.autoLoad;
+      if (typeof saved.hoverQuote === 'boolean') CFG.hoverQuote = saved.hoverQuote;
+      if (typeof saved.keepPosition === 'boolean') CFG.keepPosition = saved.keepPosition;
       if (typeof saved.reactionEnabled === 'boolean') CFG.reactionEnabled = saved.reactionEnabled;
       if (typeof saved.lastReaction === 'string') CFG.lastReaction = saved.lastReaction;
     } catch (e) { /* 忽略 */ }
@@ -76,9 +69,8 @@
   function saveConfig() {
     try {
       localStorage.setItem(CFG.storeKey, JSON.stringify({
-        minGapMs: CFG.minGapMs,
-        maxGapMs: CFG.maxGapMs,
-        autoLoad: CFG.autoLoad,
+        hoverQuote: CFG.hoverQuote,
+        keepPosition: CFG.keepPosition,
         reactionEnabled: CFG.reactionEnabled,
         lastReaction: CFG.lastReaction,
       }));
@@ -136,6 +128,23 @@
   }
   const listMenuTexts = () => Array.from(document.querySelectorAll(SEL.menuItem))
     .map((i) => clean((i.querySelector(SEL.menuText) || i).innerText));
+
+  // 消息标识：优先用消息节点自身/父级的 id 属性，没有就退回内容签名（重渲染后靠它找回同一条消息）
+  const KEY_ATTRS = ['data-message-id', 'data-msg-id', 'data-id', 'data-index', 'data-key', 'id'];
+  function itemSig(box) {
+    const imgs = box.querySelectorAll('img').length;
+    const vids = box.querySelectorAll('video').length;
+    return `${isMine(box) ? 'me' : 'other'}|${getBoxText(box).slice(0, 80)}|img${imgs}|vid${vids}`;
+  }
+  function boxKey(box) {
+    for (let el = box, depth = 0; el && depth < 2; depth++, el = el.parentElement) {
+      for (const a of KEY_ATTRS) {
+        const v = el.getAttribute ? el.getAttribute(a) : null;
+        if (v) return `${a}=${v}`;
+      }
+    }
+    return `sig=${itemSig(box)}`;
+  }
 
   /* ---------------- 引用：替你点官方的"回复" ---------------- */
   function openContextMenu(box) {
@@ -364,14 +373,6 @@
     }
     return null;
   }
-  // 加了表情回应后消息内容变了（签名会变），把已收集记录里的签名同步一下，避免批量时误判成不同消息
-  function refreshStoredSig(box) {
-    try {
-      const key = boxKey(box);
-      const idx = COLLECT.index.get(key);
-      if (idx !== undefined) COLLECT.items[idx].sig = itemSig(box);
-    } catch (e) { /* 忽略 */ }
-  }
   // 菜单弹层的 HTML，诊断用（看页面到底怎么渲染这排表情）
   function menuHtmlSnippet() {
     const root = menuRoot();
@@ -430,88 +431,9 @@
     // 只要点过就记下这次用的 emoji：即使没确认到标签，也保证下一次不重复
     CFG.lastReaction = emoji;
     saveConfig();
-    refreshStoredSig(box);
     const after = reactionBaseline(box, emoji);
     if (ok) return { ok: true, reason: '', emoji, before, after };
     return { ok: false, reason: 'unverified', emoji, before, after, menuHtml: html };
-  }
-
-  /* ---------------- 写入与发送 ---------------- */
-async function writeText(text) {
-    let editor = findEditor();
-    if (!editor) return { ok: false, reason: 'editor' };
-    editor.focus();
-    await sleep(80);
-    document.execCommand('selectAll', false, null);
-    document.execCommand('delete', false, null);
-    await sleep(60);
-
-    const probe = text.replace(/\s+/g, '').slice(0, 8);
-    const has = () => {
-      const e = findEditor();
-      return !!e && (e.textContent || '').replace(/\s+/g, '').includes(probe);
-    };
-    const attempt = (label, fn) => {
-      const e = findEditor();          // 引用预览出现后输入框可能被重建，每次重新取
-      if (!e) return;
-      try { fn(e); } catch (err) { /* 换下一种方式 */ }
-    };
-
-    attempt('paste', (e) => {
-      const dt = new DataTransfer();
-      dt.setData('text/plain', text);
-      e.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
-    });
-    await sleep(160);
-    if (!has()) {
-      attempt('insertText', () => document.execCommand('insertText', false, text));
-      await sleep(140);
-    }
-    if (!has()) {
-      attempt('input-event', (e) => {
-        e.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: text }));
-        e.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-      });
-      await sleep(140);
-    }
-    if (!has()) return { ok: false, reason: 'input' };
-    return { ok: true };
-  }
-
-  async function sendMessage() {
-    const btn = findSendBtn();
-    const btnState = btn ? { tag: btn.tagName, disabled: !!btn.disabled || btn.getAttribute('aria-disabled') === 'true' } : null;
-    if (btn && !btnState.disabled) {
-      btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-      return { ok: true, how: 'button', btn: btnState };
-    }
-    const editor = findEditor();
-    if (editor) {
-      ['keydown', 'keypress', 'keyup'].forEach((type) => {
-        editor.dispatchEvent(new KeyboardEvent(type, {
-          key: 'Enter', code: 'Enter', keyCode: 13, which: 13, charCode: type === 'keypress' ? 13 : 0,
-          bubbles: true, cancelable: true,
-        }));
-      });
-      return { ok: true, how: 'enter', btn: btnState };
-    }
-    return { ok: false, how: null, btn: btnState };
-  }
-
-  // 列表停在原地时，新消息在底部、虚拟列表不会渲染它，所以不能只靠"出现新消息"判断
-  async function waitForSend(before, timeout) {
-    const end = Date.now() + (timeout || 4000);
-    while (Date.now() < end) {
-      const own = ownBoxes();
-      if (own.length > before) {
-        const last = own[own.length - 1];
-        return last.querySelector(SEL.refInMsg) ? 'sent' : 'sent-noref';
-      }
-      const e = findEditor();
-      if (e && !clean(e.textContent || '')) return 'submitted';   // 输入框已清空：页面接受了发送
-      await sleep(150);
-    }
-    return 'none';
   }
 
   /* ---------------- 原地：发送后不跳到底部 ----------------
@@ -559,6 +481,13 @@ async function writeText(text) {
       out.push({ el: page, cls: 'page', overflowY: 'page', range: page.scrollHeight - page.clientHeight, top: page.scrollTop });
     }
     return out;
+  }
+
+  // 最可能需要拉回的滚动容器（范围最大的那个），"回到最新"按钮定位用
+  function chatScroller() {
+    const cands = scrollerCandidates();
+    if (!cands.length) return null;
+    return cands.reduce((a, b) => (b.range > a.range ? b : a)).el;
   }
 
   function innerStyleOf(anchor) {
@@ -632,6 +561,7 @@ async function writeText(text) {
 
   function pinStart(box, opts) {
     const o = opts || {};
+    if (!CFG.keepPosition) return false;
     pinStop('restart');
     const cands = scrollerCandidates();
     const away = cands.some((c) => c.range - c.top > CFG.bottomThreshold);
@@ -749,6 +679,7 @@ async function writeText(text) {
     }, 220);
   }
   function onMouseOver(e) {
+    if (!CFG.hoverQuote) return;
     const box = e.target.closest ? e.target.closest(SEL.msgBox) : null;
     if (box) {
       state.hoverBox = box;
@@ -854,62 +785,57 @@ async function writeText(text) {
 
   function togglePanel() {
     if (!panel) return;
-    const open = panel.classList.toggle('dqr-open');
-    if (!open) {
-      COLLECT.stop = true;
-      return;
-    }
-    refreshRows();
-    const list = document.getElementById('dqr-list');
-    if (list) list.scrollTop = list.scrollHeight;
-    if (CFG.autoLoad && !COLLECT.atTop) loadOlder(200);
+    panel.classList.toggle('dqr-open');
   }
 
   function createLauncher() {
     const btn = document.createElement('button');
     btn.id = 'dqr-launcher';
     btn.type = 'button';
-    btn.innerHTML = ICON.reply + '<span>逐条回复</span>';
+    btn.innerHTML = ICON.reply + '<span>助手</span>';
     btn.addEventListener('click', togglePanel);
     document.body.appendChild(btn);
     return btn;
   }
 
+  const LINKS = [
+    ['抖音私信', 'https://www.douyin.com/chat'],
+    ['B站私信', 'https://message.bilibili.com/'],
+    ['小红书私信', 'https://www.xiaohongshu.com/chat'],
+  ];
+  function linksHtml() {
+    return LINKS.map((x) => `<a class="dqr-link" href="${x[1]}" target="_blank" rel="noopener noreferrer">${x[0]}<span aria-hidden="true">↗</span></a>`).join('');
+  }
+  // 一行功能：名称 + 说明 + 独立拨动开关
+  function featHtml(id, name, desc) {
+    return `<div class="dqr-feat">
+        <div class="dqr-feat-text"><div class="dqr-feat-name">${name}</div><div class="dqr-feat-desc">${desc}</div></div>
+        <label class="dqr-toggle" title="${name}"><input type="checkbox" id="${id}"><span class="dqr-toggle-track" aria-hidden="true"></span></label>
+      </div>`;
+  }
   function createPanel() {
     const el = document.createElement('div');
     el.id = 'dqr-panel';
     el.innerHTML = `
       <div class="dqr-head">
-        <div class="dqr-title"><span class="dqr-title-text">逐条引用回复</span><span id="dqr-count" class="dqr-chip"></span></div>
+        <div class="dqr-title"><span class="dqr-title-text">私信引用回复助手</span><span class="dqr-chip">抖音</span></div>
         <button type="button" id="dqr-close" class="dqr-icon-btn" title="关闭" aria-label="关闭">×</button>
       </div>
-      <div class="dqr-switch-row">
-        <label class="dqr-switch" title="开启后：点「引用」会先给被引用的消息点一个积极表情回应（❤️ 😍 🙏 🌹 随机、不与上一次重复），再触发引用。关闭后只引用，不加表情。">
-          <input type="checkbox" id="dqr-reaction">
-          <span class="dqr-switch-track" aria-hidden="true"></span>
-          <span class="dqr-switch-text">引用时自动加表情回应</span>
-          <span class="dqr-switch-state" id="dqr-reaction-state">开</span>
-        </label>
+      <div class="dqr-sec">
+        <div class="dqr-sec-title">功能开关</div>
+        ${featHtml('dqr-sw-hover', '悬停显示「引用」按钮', '鼠标停在消息上时，右侧出现「引用」胶囊')}
+        ${featHtml('dqr-sw-pin', '引用后停在原地', '发送后不自动滚到底部，可点「回到最新」返回')}
+        ${featHtml('dqr-sw-reaction', '引用时自动加表情回应', '❤️ 😍 🙏 🌹 随机挑一个，不与上一次重复')}
       </div>
-      <div class="dqr-tools">
-        <label class="dqr-check"><input type="checkbox" id="dqr-only-other" checked><span>只列对方消息</span></label>
-        <label class="dqr-check"><input type="checkbox" id="dqr-auto-load"><span>自动加载更早</span></label>
-        <span class="dqr-gap">间隔 <input type="number" id="dqr-gap-min" min="1" step="1"> – <input type="number" id="dqr-gap-max" min="1" step="1"> 秒</span>
+      <div class="dqr-sec">
+        <div class="dqr-sec-title">直达私信</div>
+        <div class="dqr-links">${linksHtml()}</div>
       </div>
-      <div class="dqr-tools dqr-tools-second">
-        <button type="button" id="dqr-refresh" class="dqr-btn dqr-btn-ghost">刷新</button>
-        <button type="button" id="dqr-older" class="dqr-btn dqr-btn-ghost">加载更早</button>
-        <button type="button" id="dqr-load-stop" class="dqr-btn dqr-btn-ghost" disabled>停止加载</button>
-      </div>
-      <div id="dqr-list"></div>
       <div class="dqr-foot">
-        <div id="dqr-status">每条都要你自己填写内容，留空的不会发送。</div>
+        <div id="dqr-status">点消息旁的「引用」即可开始；上面的开关即时生效</div>
         <div class="dqr-foot-btns">
           <button type="button" id="dqr-test" class="dqr-btn dqr-btn-text">测试引用</button>
           <button type="button" id="dqr-diag" class="dqr-btn dqr-btn-text">复制诊断</button>
-          <span class="dqr-spacer"></span>
-          <button type="button" id="dqr-stop" class="dqr-btn dqr-btn-danger" disabled>停止</button>
-          <button type="button" id="dqr-send" class="dqr-btn dqr-btn-primary">按顺序发送</button>
         </div>
       </div>
     `;
@@ -917,432 +843,31 @@ async function writeText(text) {
 
     const $ = (id) => el.querySelector(`#${id}`);
     $('dqr-close').addEventListener('click', () => el.classList.remove('dqr-open'));
-    $('dqr-only-other').addEventListener('change', refreshRows);
-    $('dqr-refresh').addEventListener('click', () => { resetCollect(); refreshRows(); });
-    $('dqr-send').addEventListener('click', runBatch);
-    $('dqr-stop').addEventListener('click', () => { state.stop = true; });
-    $('dqr-older').addEventListener('click', () => loadOlder(200));
-    $('dqr-load-stop').addEventListener('click', () => { COLLECT.stop = true; });
-    $('dqr-auto-load').checked = CFG.autoLoad;
-    $('dqr-auto-load').addEventListener('change', () => {
-      CFG.autoLoad = $('dqr-auto-load').checked;
-      saveConfig();
-    });
-    const reactionSwitch = $('dqr-reaction');
-    const reactionState = $('dqr-reaction-state');
-    const syncReactionSwitch = () => {
-      reactionSwitch.checked = CFG.reactionEnabled;
-      if (reactionState) reactionState.textContent = CFG.reactionEnabled ? '开' : '关';
-    };
-    syncReactionSwitch();
-    reactionSwitch.addEventListener('change', () => {
-      CFG.reactionEnabled = reactionSwitch.checked;
-      saveConfig();
-      syncReactionSwitch();
-      log(CFG.reactionEnabled ? '引用时会自动加表情回应' : '已关闭引用时的表情回应');
-    });
     $('dqr-test').addEventListener('click', testQuote);
     $('dqr-diag').addEventListener('click', copyDiag);
-    $('dqr-gap-min').value = Math.round(CFG.minGapMs / 1000);
-    $('dqr-gap-max').value = Math.round(CFG.maxGapMs / 1000);
-    const onGap = () => {
-      const a = Math.max(1, Number($('dqr-gap-min').value) || 2);
-      const b = Math.max(a, Number($('dqr-gap-max').value) || a);
-      CFG.minGapMs = a * 1000;
-      CFG.maxGapMs = b * 1000;
-      $('dqr-gap-min').value = a;
-      $('dqr-gap-max').value = b;
-      saveConfig();
+
+    const bindSwitch = (id, key, label, onChange) => {
+      const input = $(id);
+      if (!input) return;
+      input.checked = !!CFG[key];
+      input.addEventListener('change', () => {
+        CFG[key] = input.checked;
+        saveConfig();
+        if (onChange) onChange(input.checked);
+        log(`${label}：${input.checked ? '开' : '关'}`);
+      });
     };
-    $('dqr-gap-min').addEventListener('change', onGap);
-    $('dqr-gap-max').addEventListener('change', onGap);
+    bindSwitch('dqr-sw-hover', 'hoverQuote', '悬停显示「引用」按钮', (on) => {
+      if (!on && hoverBtn) {
+        hoverBtn.style.display = 'none';
+        state.hoverBox = null;
+      }
+    });
+    bindSwitch('dqr-sw-pin', 'keepPosition', '引用后停在原地', (on) => {
+      if (!on && PIN.active) pinStop('restart');
+    });
+    bindSwitch('dqr-sw-reaction', 'reactionEnabled', '引用时自动加表情回应');
     return el;
-  }
-
-/* ---------------- 消息收集：把虚拟列表里没渲染出来的消息也抓进来 ---------------- */
-  const COLLECT = {
-    title: '',
-    items: [],          // 按时间从旧到新
-    index: new Map(),   // key -> 在 items 里的位置
-    keyBroken: false,   // 属性键不可靠时退回按内容签名
-    loading: false,
-    stop: false,
-    atTop: false,
-  };
-  const KEY_ATTRS = ['data-message-id', 'data-msg-id', 'data-id', 'data-index', 'data-key', 'id'];
-
-  function itemSig(box) {
-    const imgs = box.querySelectorAll('img').length;
-    const vids = box.querySelectorAll('video').length;
-    return `${isMine(box) ? 'me' : 'other'}|${getBoxText(box).slice(0, 80)}|img${imgs}|vid${vids}`;
-  }
-  function boxKey(box) {
-    if (!COLLECT.keyBroken) {
-      for (let el = box, depth = 0; el && depth < 2; depth++, el = el.parentElement) {
-        for (const a of KEY_ATTRS) {
-          const v = el.getAttribute ? el.getAttribute(a) : null;
-          if (v) return `${a}=${v}`;
-        }
-      }
-    }
-    return `sig=${itemSig(box)}`;
-  }
-  function resetCollect() {
-    COLLECT.items = [];
-    COLLECT.index.clear();
-    COLLECT.atTop = false;
-  }
-  function reindex() {
-    COLLECT.index.clear();
-    COLLECT.items.forEach((it, i) => COLLECT.index.set(it.key, i));
-  }
-  // 把当前渲染出来的消息并入收集结果，保持从旧到新的顺序
-  function harvest() {
-    const boxes = getBoxes();
-    let added = 0;
-    let nextKnown = COLLECT.items.length;
-    for (let i = boxes.length - 1; i >= 0; i--) {
-      const box = boxes[i];
-      const key = boxKey(box);
-      const sig = itemSig(box);
-      const known = COLLECT.index.get(key);
-      if (known !== undefined) {
-        if (COLLECT.items[known].sig !== sig) {
-          // 同一个键对应了不同内容，说明这个属性不是消息标识，改用内容签名重新收集
-          COLLECT.keyBroken = true;
-          resetCollect();
-          return harvest();
-        }
-        nextKnown = known;
-        continue;
-      }
-      COLLECT.items.splice(nextKnown, 0, {
-        key, sig, mine: isMine(box), sender: getSender(box), text: getBoxText(box), ref: getRefText(box), box,
-      });
-      reindex();
-      nextKnown = COLLECT.index.get(key);
-      added++;
-    }
-    return added;
-  }
-  function findBoxByKey(key) {
-    return getBoxes().find((b) => boxKey(b) === key) || null;
-  }
-  function chatScroller() {
-    const cands = scrollerCandidates();
-    if (!cands.length) return null;
-    return cands.reduce((a, b) => (b.range > a.range ? b : a)).el;
-  }
-  function viewSnapshot() {
-    const sc = chatScroller();
-    const box = getBoxes()[0];
-    if (!sc || !box) return null;
-    return { key: boxKey(box), offset: box.getBoundingClientRect().top - sc.getBoundingClientRect().top };
-  }
-  // 目标消息不在页面上时，滚动列表直到它渲染出来
-  async function locateItem(item) {
-    if (item.box && item.box.isConnected) return true;
-    const sc = chatScroller();
-    if (!sc) return false;
-    harvest();
-    let dir = -1;
-    for (let step = 0; step < 200; step++) {
-      const target = COLLECT.index.get(item.key);
-      if (target === undefined) return false;
-      const idxs = getBoxes().map((b) => COLLECT.index.get(boxKey(b))).filter((v) => v !== undefined);
-      const min = idxs.length ? Math.min.apply(null, idxs) : target;
-      const max = idxs.length ? Math.max.apply(null, idxs) : target;
-      if (idxs.length) dir = target < min ? -1 : target > max ? 1 : dir;
-      const prev = sc.scrollTop;
-      sc.scrollTop += dir * sc.clientHeight * 0.5;
-      await sleep(180);
-      const box = findBoxByKey(item.key);
-      if (box) {
-        item.box = box;
-        return true;
-      }
-      if (sc.scrollTop === prev) {
-        if (dir === -1 && target > max) dir = 1;
-        else if (dir === 1 && target < min) dir = -1;
-        else return false;
-      }
-    }
-    return false;
-  }
-  async function restoreView(view) {
-    if (!view) return;
-    const sc = chatScroller();
-    if (!sc) return;
-    let box = findBoxByKey(view.key);
-    if (!box) {
-      const item = COLLECT.items.find((it) => it.key === view.key);
-      if (!item || !(await locateItem(item))) return;
-      box = item.box;
-    }
-    sc.scrollTop += box.getBoundingClientRect().top - sc.getBoundingClientRect().top - view.offset;
-    await sleep(220);
-  }
-  async function collectOlder(maxAdd) {
-    const sc = chatScroller();
-    if (!sc) return 0;
-    COLLECT.loading = true;
-    COLLECT.stop = false;
-    COLLECT.atTop = false;
-    let added = 0;
-    let idle = 0;
-    const t0 = Date.now();
-    while (!COLLECT.stop && added < maxAdd && idle < 3 && Date.now() - t0 < 45000) {
-      sc.scrollTop = Math.max(0, sc.scrollTop - sc.clientHeight * 0.5);
-      await sleep(sc.scrollTop <= 0 ? 700 : 220);
-      const got = harvest();
-      added += got;
-      idle = got > 0 ? 0 : idle + 1;
-      setCount(added);
-      if (sc.scrollTop <= 0 && idle >= 2) {
-        COLLECT.atTop = true;
-        break;
-      }
-    }
-    COLLECT.loading = false;
-    return added;
-  }
-  function setCount(extra) {
-    const el = document.getElementById('dqr-count');
-    if (!el) return;
-    let text = `共 ${COLLECT.items.length} 条`;
-    if (COLLECT.loading) text += ` · 加载中 +${extra || 0}`;
-    else if (COLLECT.atTop) text += ' · 已到最早';
-    el.textContent = text;
-  }
-
-  async function loadOlder(maxAdd) {
-    if (COLLECT.loading || state.sending) return;
-    COLLECT.busy = true;
-    const olderBtn = document.getElementById('dqr-older');
-    const loadStop = document.getElementById('dqr-load-stop');
-    const view = viewSnapshot();
-    const wasPinned = PIN.active;
-    const pinnedAnchor = PIN.anchor;
-    if (wasPinned) pinStop('collect');
-    if (olderBtn) olderBtn.disabled = true;
-    if (loadStop) loadStop.disabled = false;
-    const added = await collectOlder(maxAdd);
-    if (olderBtn) olderBtn.disabled = false;
-    if (loadStop) loadStop.disabled = true;
-    await restoreView(view);
-    if (wasPinned && pinnedAnchor && pinnedAnchor.isConnected) pinStart(pinnedAnchor);
-    renderRows();
-    log(added ? `新加载了 ${added} 条更早的消息` : (COLLECT.atTop ? '已经是最早的消息了' : '没有加载到更早的消息'));
-    COLLECT.busy = false;
-  }
-
-  /* ---------------- 逐条回复面板 ---------------- */
-const STATUS_TEXT = {
-    '': '',
-    sending: '发送中…',
-    sent: '已发送',
-    'sent-noref': '已发送，但没看到引用块',
-    submitted: '已提交，消息在底部（停在原地所以没显示）',
-    'fail:notfound': '这条消息没在页面上找到',
-    'fail:menu': '没有找到"回复"菜单项',
-    'fail:editor': '没有找到输入框',
-    'fail:input': '输入框没有接受文本',
-    'fail:send': '没有找到发送方式',
-    'fail:unsent': '点了发送，但输入框里还有内容，可能没发出去',
-  };
-
-  function setRowStatus(row, status) {
-    row.status = status;
-    if (row.itemEl) row.itemEl.dataset.s = status;
-    if (!row.statusEl) return;
-    row.statusEl.textContent = STATUS_TEXT[status] || status;
-    row.statusEl.dataset.s = status;
-  }
-  function refreshRows() {
-    const title = getChatTitle();
-    if (title !== COLLECT.title) {
-      COLLECT.title = title;
-      resetCollect();
-    }
-    harvest();
-    renderRows();
-  }
-  function renderRows() {
-    const onlyOther = document.getElementById('dqr-only-other').checked;
-    const saved = new Map(state.rows.map((r) => [r.key, { reply: r.reply, status: r.status }]));
-    const rows = [];
-    COLLECT.items.forEach((it) => {
-      if (onlyOther && it.mine) return;
-      const prev = saved.get(it.key);
-      rows.push({
-        key: it.key,
-        item: it,
-        sender: it.sender,
-        text: it.text,
-        ref: it.ref,
-        reply: prev ? prev.reply : '',
-        status: prev ? prev.status : '',
-        statusEl: null,
-        itemEl: null,
-      });
-    });
-    state.rows = rows;
-    const list = document.getElementById('dqr-list');
-    const keepTop = list.scrollTop;
-    list.innerHTML = '';
-    if (!rows.length) {
-      list.innerHTML = '<div class="dqr-empty">当前会话还没有可引用的消息</div>';
-      setCount();
-      return;
-    }
-    rows.forEach((row, i) => {
-      const item = document.createElement('div');
-      item.className = 'dqr-row';
-      row.itemEl = item;
-      const head = document.createElement('div');
-      head.className = 'dqr-row-head';
-      const idx = document.createElement('span');
-      idx.className = 'dqr-row-idx';
-      idx.textContent = String(i + 1);
-      const who = document.createElement('span');
-      who.className = 'dqr-row-who';
-      who.textContent = row.sender;
-      const txt = document.createElement('span');
-      txt.className = 'dqr-row-text';
-      txt.textContent = row.text || '[非文本消息]';
-      head.append(idx, who, txt);
-      if (row.ref) {
-        const q = document.createElement('span');
-        q.className = 'dqr-row-quote';
-        q.textContent = `引用：${row.ref.slice(0, 20)}`;
-        head.appendChild(q);
-      }
-      const ta = document.createElement('textarea');
-      ta.className = 'dqr-ta';
-      ta.rows = 1;
-      ta.placeholder = '对这条消息的回复，留空则跳过';
-      ta.value = row.reply;
-      const grow = () => {
-        ta.style.height = 'auto';
-        ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
-      };
-      ta.addEventListener('input', () => {
-        row.reply = ta.value;
-        item.classList.toggle('dqr-has-reply', !!ta.value.trim());
-        grow();
-      });
-      const st = document.createElement('div');
-      st.className = 'dqr-row-status';
-      row.statusEl = st;
-      item.append(head, ta, st);
-      list.appendChild(item);
-      item.classList.toggle('dqr-has-reply', !!row.reply.trim());
-      setRowStatus(row, row.status);
-      if (row.reply) grow();
-    });
-    list.scrollTop = keepTop;
-    setCount();
-  }
-
-async function runBatch() {
-    if (state.sending) return;
-    if (COLLECT.busy) {
-      // 加载更早消息期间点发送：先停掉加载，再继续，不能什么都不发生
-      COLLECT.stop = true;
-      log('正在停止加载更早的消息…');
-      const t0 = Date.now();
-      while (COLLECT.busy && Date.now() - t0 < 4000) await sleep(100);
-    }
-    harvest();
-    renderRows();
-    const rows = state.rows.filter((r) => clean(r.reply));
-    if (!rows.length) {
-      log('还没有填写任何回复内容');
-      return;
-    }
-    state.sending = true;
-    state.stop = false;
-    state.batchLog = [];
-    const sendBtn = document.getElementById('dqr-send');
-    const stopBtn = document.getElementById('dqr-stop');
-    sendBtn.disabled = true;
-    stopBtn.disabled = false;
-    // 发送期间不响应"官方回复"的自动锁定，位置由这里统一管理
-    state.autoPinOff = true;
-    if (PIN.active) pinStop('batch');
-    const view = viewSnapshot();
-    const allHere = rows.every((r) => r.item.box && r.item.box.isConnected);
-    // 目标都在页面上：全程停在原地；否则需要滚动去找消息，结束后回到原位置
-    if (allHere) pinStart(null, { maxMs: 10 * 60 * 1000, sticky: true });
-    const tally = {};
-    const bump = (k) => { tally[k] = (tally[k] || 0) + 1; };
-
-    for (let i = 0; i < rows.length; i++) {
-      if (state.stop) break;
-      const row = rows[i];
-      const entry = { i: i + 1, key: row.key, text: row.text.slice(0, 30) };
-      state.batchLog.push(entry);
-      setRowStatus(row, 'sending');
-
-      const found = await locateItem(row.item);
-      if (!found) {
-        entry.status = 'fail:notfound';
-        setRowStatus(row, 'fail:notfound');
-        bump('fail:notfound');
-        continue;
-      }
-      // 先点表情回应，再触发引用（引用状态下右键菜单可能变化、消息节点可能重渲染）；加不上不影响发送
-      const rx = await addReaction(row.item.box, row.item.key);
-      entry.reaction = rx.ok ? rx.emoji : { fail: rx.reason, emoji: rx.emoji };
-      const quoteTarget = liveBoxOf(row.item.box, row.item.key) || row.item.box;
-      const q = await quoteMessage(quoteTarget);
-      entry.quote = q.ok ? 'ok' : { fail: q.reason, menuTexts: q.menuTexts };
-      if (!q.ok) {
-        setRowStatus(row, 'fail:menu');
-        bump('fail:menu');
-        continue;
-      }
-      await sleep(350);
-      const w = await writeText(clean(row.reply));
-      entry.write = w.ok ? 'ok' : w.reason;
-      if (!w.ok) {
-        const st = w.reason === 'input' ? 'fail:input' : 'fail:editor';
-        setRowStatus(row, st);
-        bump(st);
-        continue;
-      }
-      const before = ownBoxes().length;
-      const s = await sendMessage();
-      entry.send = { how: s.how, btn: s.btn };
-      if (!s.ok) {
-        setRowStatus(row, 'fail:send');
-        bump('fail:send');
-        continue;
-      }
-      const result = await waitForSend(before, 4000);
-      entry.result = result;
-      entry.ownDelta = ownBoxes().length - before;
-      const status = result === 'none' ? 'fail:unsent' : result;
-      setRowStatus(row, status);
-      bump(status);
-      if (i < rows.length - 1 && !state.stop) await sleep(randInt(CFG.minGapMs, CFG.maxGapMs));
-    }
-
-    state.sending = false;
-    state.autoPinOff = false;
-    sendBtn.disabled = false;
-    stopBtn.disabled = true;
-    if (allHere) {
-      PIN.sticky = false;
-      pinTouch();
-    } else {
-      await restoreView(view);
-      const anchor = view ? findBoxByKey(view.key) : null;
-      if (anchor) pinStart(anchor);
-    }
-    const okCount = (tally.sent || 0) + (tally['sent-noref'] || 0) + (tally.submitted || 0);
-    const parts = Object.keys(tally).map((k) => `${k}×${tally[k]}`).join('，');
-    log(`${state.stop ? '已停止' : '完成'}：成功 ${okCount} / ${rows.length} 条${parts ? `（${parts}）` : ''}`);
   }
 
   /* ---------------- 诊断 ---------------- */
@@ -1371,7 +896,7 @@ async function runBatch() {
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.8.7',
+      version: '0.9.0',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {
@@ -1386,8 +911,6 @@ async function runBatch() {
       },
       scrollers: scrollerCandidates().map((c) => ({ cls: c.cls, overflowY: c.overflowY, range: Math.round(c.range), top: Math.round(c.top) })),
       pin: { active: PIN.active, log: PIN.log.slice(-40) },
-      batch: state.batchLog.slice(-30),
-      collect: { count: COLLECT.items.length, keyBroken: COLLECT.keyBroken, atTop: COLLECT.atTop, sampleKey: COLLECT.items.length ? COLLECT.items[COLLECT.items.length - 1].key : '' },
       menuTexts: listMenuTexts(),
       refPreview: refPreviewSnapshot(),
       // 表情回应：开关、候选、上一次用的（用来确认不连续），以及当前画面里能点到的 emoji 候选
@@ -1445,8 +968,7 @@ async function runBatch() {
       const item = e.target.closest ? e.target.closest(SEL.menuItem) : null;
       const desc = item ? item.querySelector(SEL.menuText) : null;
       if (desc && clean(desc.innerText) === '回复' && ctxBox && ctxBox.isConnected && Date.now() - ctxAt < 5000) {
-        pinStart(ctxBox);
-        log('检测到官方"回复"，已锁定位置');
+        if (pinStart(ctxBox)) log('检测到官方"回复"，已锁定位置');
         return;
       }
       // 其他入口（悬停操作条等）：点击后出现引用预览就锁定
@@ -1455,8 +977,7 @@ async function runBatch() {
       setTimeout(() => {
         if (state.autoPinOff || !box || !box.isConnected) return;
         if (refPreviewSnapshot().count > before) {
-          pinStart(box);
-          log('已进入引用回复，已锁定位置');
+          if (pinStart(box)) log('已进入引用回复，已锁定位置');
         }
       }, 80);
     }, true);
