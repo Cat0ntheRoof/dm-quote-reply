@@ -883,10 +883,17 @@ async function writeText(text) {
         <div class="dqr-title"><span class="dqr-title-text">逐条引用回复</span><span id="dqr-count" class="dqr-chip"></span></div>
         <button type="button" id="dqr-close" class="dqr-icon-btn" title="关闭" aria-label="关闭">×</button>
       </div>
+      <div class="dqr-switch-row">
+        <label class="dqr-switch" title="开启后：点「引用」会先给被引用的消息点一个积极表情回应（❤️ 😍 🙏 🌹 随机、不与上一次重复），再触发引用。关闭后只引用，不加表情。">
+          <input type="checkbox" id="dqr-reaction">
+          <span class="dqr-switch-track" aria-hidden="true"></span>
+          <span class="dqr-switch-text">引用时自动加表情回应</span>
+          <span class="dqr-switch-state" id="dqr-reaction-state">开</span>
+        </label>
+      </div>
       <div class="dqr-tools">
         <label class="dqr-check"><input type="checkbox" id="dqr-only-other" checked><span>只列对方消息</span></label>
         <label class="dqr-check"><input type="checkbox" id="dqr-auto-load"><span>自动加载更早</span></label>
-        <label class="dqr-check" title="引用时给原消息点一个积极表情，随机且不与上一次重复"><input type="checkbox" id="dqr-reaction"><span>引用时加表情回应</span></label>
         <span class="dqr-gap">间隔 <input type="number" id="dqr-gap-min" min="1" step="1"> – <input type="number" id="dqr-gap-max" min="1" step="1"> 秒</span>
       </div>
       <div class="dqr-tools dqr-tools-second">
@@ -921,10 +928,18 @@ async function writeText(text) {
       CFG.autoLoad = $('dqr-auto-load').checked;
       saveConfig();
     });
-    $('dqr-reaction').checked = CFG.reactionEnabled;
-    $('dqr-reaction').addEventListener('change', () => {
-      CFG.reactionEnabled = $('dqr-reaction').checked;
+    const reactionSwitch = $('dqr-reaction');
+    const reactionState = $('dqr-reaction-state');
+    const syncReactionSwitch = () => {
+      reactionSwitch.checked = CFG.reactionEnabled;
+      if (reactionState) reactionState.textContent = CFG.reactionEnabled ? '开' : '关';
+    };
+    syncReactionSwitch();
+    reactionSwitch.addEventListener('change', () => {
+      CFG.reactionEnabled = reactionSwitch.checked;
       saveConfig();
+      syncReactionSwitch();
+      log(CFG.reactionEnabled ? '引用时会自动加表情回应' : '已关闭引用时的表情回应');
     });
     $('dqr-test').addEventListener('click', testQuote);
     $('dqr-diag').addEventListener('click', copyDiag);
@@ -1356,7 +1371,7 @@ async function runBatch() {
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.8.6',
+      version: '0.8.7',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {

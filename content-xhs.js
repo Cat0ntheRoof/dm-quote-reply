@@ -1412,7 +1412,7 @@
     const editor = findEditor();
     const btn = findSendBtn();
     return {
-      version: '0.8.6',
+      version: '0.8.7',
       platform: 'xhs',
       url: location.href,
       chatTitle: getChatTitle(),
