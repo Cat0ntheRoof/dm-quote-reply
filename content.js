@@ -323,15 +323,37 @@
     });
     try { el.click(); } catch (e) { /* 忽略 */ }
   }
-  // 这条消息附近出现了几个该 emoji（用来确认回应是否挂上：消息原文本身带 emoji 时用前后差值判断）
-  function reactionCount(box, emoji) {
+  // 回应标签可能是文字（innerText 含 emoji），也可能是带 alt/title/aria-label 的图标。
+  // 统计某个容器里这个 emoji 出现几次；和点击前比较，涨了就算挂上了（消息原文本身带 emoji 也没关系）
+  function reactionHits(scope, emoji) {
     const want = normEmoji(emoji);
-    if (!want) return 0;
-    // 回应标签可能挂在消息气泡外面、行容器里，往上多看两层
-    let scope = box;
-    for (let i = 0; i < 2 && scope.parentElement; i++) scope = scope.parentElement;
+    if (!want || !scope) return 0;
+    let n = 0;
     const text = normEmoji(scope.innerText || scope.textContent || '');
-    return text.split(want).length - 1;
+    n += text.split(want).length - 1;
+    const attrs = scope.querySelectorAll('[alt], [title], [aria-label]');
+    for (let i = 0; i < attrs.length; i++) {
+      const v = attrs[i].getAttribute('alt') || attrs[i].getAttribute('title') || attrs[i].getAttribute('aria-label') || '';
+      const nv = normEmoji(v).replace(/\s+/g, '');
+      if (nv === want || (nv.startsWith(want) && nv.length - want.length <= 3)) n += 1;
+    }
+    return n;
+  }
+  // 这条消息附近的容器（往上最多 3 层，不跨到 body）
+  function reactionScopeOf(box) {
+    let scope = box;
+    for (let i = 0; i < 3 && scope.parentElement && scope.parentElement !== document.body; i++) {
+      scope = scope.parentElement;
+    }
+    return scope;
+  }
+  // 点击前的基线：消息附近 + 整页
+  function reactionBaseline(box, emoji) {
+    return { near: reactionHits(reactionScopeOf(box), emoji), page: reactionHits(document.body, emoji) };
+  }
+  function reactionGrown(box, emoji, base) {
+    return reactionHits(reactionScopeOf(box), emoji) > base.near
+      || reactionHits(document.body, emoji) > base.page;
   }
   // 加完表情回应/引用触发后，消息节点可能被重新渲染：按 key 找回当前还挂在页面上的同一条消息
   function liveBoxOf(box, key) {
@@ -361,7 +383,7 @@
     if (!live) return { ok: false, reason: 'box' };
     box = live;
     const emoji = pickReaction();
-    const before = reactionCount(box, emoji);
+    const before = reactionBaseline(box, emoji);
     closeMenu();                     // 万一还有别的菜单开着，先关掉
     await sleep(60);
     await openContextMenu(box);
@@ -393,21 +415,25 @@
       };
     }
     clickElement(btn);
-    await sleep(300);
-    const after = reactionCount(box, emoji);
-    const ok = after > before;
+    // 确认：最多等 1.2 秒，看页面里这个 emoji（文字或 alt/title/aria-label）有没有多出来
+    // 回应标签可能是异步渲染的，也可能不是文字而是图标，所以给足时间并看两类信号
+    let ok = false;
+    const confirmEnd = Date.now() + 1200;
+    while (Date.now() < confirmEnd) {
+      if (reactionGrown(box, emoji, before)) { ok = true; break; }
+      await sleep(100);
+    }
     const html = ok ? '' : menuHtmlSnippet();
     const stillOpen = Array.from(document.querySelectorAll(SEL.menuItem))
       .some((n) => n.getBoundingClientRect().width > 0);
     if (stillOpen) closeMenu();      // 菜单还开着就收掉，后续引用要干净状态
-    if (ok) {
-      CFG.lastReaction = emoji;
-      saveConfig();
-      refreshStoredSig(box);
-    } else {
-      return { ok: false, reason: 'unverified', emoji, before, after, menuHtml: html };
-    }
-    return { ok: true, reason: '', emoji, before, after };
+    // 只要点过就记下这次用的 emoji：即使没确认到标签，也保证下一次不重复
+    CFG.lastReaction = emoji;
+    saveConfig();
+    refreshStoredSig(box);
+    const after = reactionBaseline(box, emoji);
+    if (ok) return { ok: true, reason: '', emoji, before, after };
+    return { ok: false, reason: 'unverified', emoji, before, after, menuHtml: html };
   }
 
   /* ---------------- 写入与发送 ---------------- */
@@ -777,6 +803,7 @@ async function writeText(text) {
     if (rx && rx.reason !== 'off') {
       if (rx.ok) extra = `，已给原消息点了 ${rx.emoji}`;
       else if (rx.reason === 'no-reaction') extra = '，这个右键菜单里没有表情回应（群聊或该类消息可能不支持）';
+      else if (rx.reason === 'unverified') extra = `，已点 ${rx.emoji}（未确认到回应标签，不影响引用）`;
       else extra = `，表情回应没加上（${rx.reason}）`;
     }
     log(base + extra);
@@ -1329,7 +1356,7 @@ async function runBatch() {
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.8.5',
+      version: '0.8.6',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {
