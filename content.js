@@ -201,6 +201,12 @@
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 ? r : null;
   }
+  function classOf(el) {
+    if (!el) return '';
+    if (typeof el.className === 'string') return el.className;
+    // SVG 元素的 className 是 SVGAnimatedString
+    return String((el.className && el.className.baseVal) || el.getAttribute('class') || '');
+  }
   function pickReaction() {
     const last = normEmoji(CFG.lastReaction);
     const pool = CFG.reactions.filter((e) => normEmoji(e) !== last);
@@ -232,36 +238,70 @@
     });
     return best;
   }
-  // 兜底：如果菜单里那排表情是按图片渲染的（无文字/alt），按"菜单里一排只含图标的小方块"的
-  // 位置顺序对应（抖音菜单实测顺序：❤️ 😍 🤗 🙏 🌹 …）。只在文案匹配完全失败时用。
+  // 兜底：表情是按图标渲染的（无文字/alt），按"弹层里一排只含图标的小方块"的位置顺序对应
+  // 抖音菜单实测顺序：❤️ 😍 🤗 🙏 🌹 …。只在文案匹配完全失败时用。
   const REACTION_ORDER = ['❤️', '😍', '🤗', '🙏', '🌹'];
-  function findReactionByOrder(emoji) {
-    const idx = REACTION_ORDER.findIndex((e) => normEmoji(e) === normEmoji(emoji));
-    if (idx < 0) return null;
-    const item = document.querySelector(SEL.menuItem);
-    if (!item) return null;
-    const root = item.closest('[class*="Pop"]') || item.parentElement;
-    if (!root) return null;
+  // 菜单根：从菜单项往上找，取仍像弹层（宽 ≤380、高 ≤760）的最高祖先，这样和菜单同弹层的表情栏也能扫到
+  function menuRoot() {
+    const items = Array.from(document.querySelectorAll(SEL.menuItem))
+      .filter((n) => n.getBoundingClientRect().width > 0);
+    if (!items.length) return null;
+    let el = items[0].parentElement;
+    let best = el;
+    for (let i = 0; i < 5 && el && el !== document.body; i++) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 380 || r.height > 760) break;
+      best = el;
+      el = el.parentElement;
+    }
+    return best;
+  }
+  // 弹层里"一排只含图标的小方块"（表情回应栏常见渲染：无文字、无 alt 的图标按钮）
+  function reactionRowCandidates() {
+    const root = menuRoot();
+    if (!root) return [];
     const groups = new Map();
-    Array.from(root.querySelectorAll('div, span, button, li, img')).forEach((el) => {
+    Array.from(root.querySelectorAll('div, span, button, li, img, svg')).forEach((el) => {
       if (el.closest('#dqr-panel, #dqr-hover-btn, #dqr-launcher')) return;
       const r = visibleRect(el);
-      if (!r || r.width < 20 || r.width > 64 || r.height < 20 || r.height > 64) return;
+      if (!r || r.width < 16 || r.width > 72 || r.height < 16 || r.height > 72) return;
       if (Math.abs(r.width - r.height) > 18) return;
-      // 只要"没有文字"的纯图标元素，避免选中带"回复/删除"等字样的操作按钮
-      if (clean(el.innerText || el.textContent)) return;
+      if (clean(el.innerText || el.textContent)) return;   // 只要纯图标（带"回复/删除"文字的操作按钮排除）
       const p = el.parentElement;
       if (!p) return;
       if (!groups.has(p)) groups.set(p, []);
       groups.get(p).push({ el, r });
     });
+    let best = [];
     for (const list of groups.values()) {
-      if (list.length < 4) continue;
+      if (list.length < 4 || list.length > 20) continue;
       const sorted = list.slice().sort((a, b) => a.r.left - b.r.left);
-      const row = sorted.filter((x) => Math.abs(x.r.top - sorted[0].r.top) < 12);
-      if (row.length >= 4 && row[idx]) return row[idx].el;
+      const row = sorted.filter((x) => Math.abs(x.r.top - sorted[0].r.top) < 14);
+      if (row.length >= 4 && row.length > best.length) best = row;
     }
-    return null;
+    return best;
+  }
+  function findReactionByOrder(emoji) {
+    const idx = REACTION_ORDER.findIndex((e) => normEmoji(e) === normEmoji(emoji));
+    if (idx < 0) return null;
+    const row = reactionRowCandidates();
+    return row[idx] ? row[idx].el : null;
+  }
+  // 诊断：弹层里所有小图标块长什么样（失败时用来判断表情栏是否真的存在、怎么渲染）
+  function rowProbe() {
+    const root = menuRoot();
+    if (!root) return [];
+    const out = new Set();
+    Array.from(root.querySelectorAll('div, span, button, li, img, svg')).forEach((el) => {
+      const r = visibleRect(el);
+      if (!r || r.width < 14 || r.height < 14 || r.width > 72 || r.height > 72) return;
+      if (clean(el.innerText || el.textContent)) return;
+      const tag = el.tagName.toLowerCase();
+      const cls = classOf(el).slice(0, 60);
+      const src = tag === 'img' ? String(el.getAttribute('src') || '').split('?')[0].slice(-40) : '';
+      out.add(`${tag}.${cls} ${Math.round(r.width)}x${Math.round(r.height)}${src ? ' ' + src : ''}`);
+    });
+    return Array.from(out).slice(0, 30);
   }
   // 诊断用：画面里像表情回应按钮的小元素都收集一下（菜单打开时能看出页面实际用的是什么标签/emoji）
   function visibleEmojiCandidates() {
@@ -310,11 +350,10 @@
       if (idx !== undefined) COLLECT.items[idx].sig = itemSig(box);
     } catch (e) { /* 忽略 */ }
   }
-  // 菜单容器的一小段 HTML，诊断用（看页面到底怎么渲染这排表情）
+  // 菜单弹层的 HTML，诊断用（看页面到底怎么渲染这排表情）
   function menuHtmlSnippet() {
-    const item = document.querySelector(SEL.menuItem);
-    const pop = item ? (item.parentElement || item) : null;
-    return pop ? pop.outerHTML.slice(0, 1500) : '';
+    const root = menuRoot();
+    return root ? root.outerHTML.slice(0, 4000) : '';
   }
   async function addReaction(box, key) {
     if (!CFG.reactionEnabled) return { ok: false, reason: 'off' };
@@ -333,13 +372,25 @@
       if (btn) break;
       await sleep(60);
     }
-    if (!btn) btn = findReactionByOrder(emoji);   // 表情是图片渲染时的兜底
+    let row = [];
+    if (!btn) {
+      // 表情是图标（无文字 / 无 alt）渲染时，按弹层里那排小方块的位置顺序兜底
+      row = reactionRowCandidates();
+      const idx = REACTION_ORDER.findIndex((e) => normEmoji(e) === normEmoji(emoji));
+      if (row[idx]) btn = row[idx].el;
+    }
     if (!btn) {
       const texts = listMenuTexts();
       const emojis = visibleEmojiCandidates();
+      const probe = rowProbe();
       const html = menuHtmlSnippet();
+      const looksEmpty = !row.length && !emojis.length;
       closeMenu();
-      return { ok: false, reason: 'menu', emoji, menuTexts: texts, emojis, menuHtml: html };
+      return {
+        ok: false,
+        reason: looksEmpty ? 'no-reaction' : 'menu',
+        emoji, menuTexts: texts, emojis, rowCount: row.length, probe, menuHtml: html,
+      };
     }
     clickElement(btn);
     await sleep(300);
@@ -723,7 +774,11 @@ async function writeText(text) {
     if (editor) editor.focus();
     const base = after.count > before.count ? '已进入引用回复，可以直接输入' : '已点击"回复"，但没检测到引用预览，请看诊断';
     let extra = '';
-    if (rx && rx.reason !== 'off') extra = rx.ok ? `，已给原消息点了 ${rx.emoji}` : `，表情回应没加上（${rx.reason}）`;
+    if (rx && rx.reason !== 'off') {
+      if (rx.ok) extra = `，已给原消息点了 ${rx.emoji}`;
+      else if (rx.reason === 'no-reaction') extra = '，这个右键菜单里没有表情回应（群聊或该类消息可能不支持）';
+      else extra = `，表情回应没加上（${rx.reason}）`;
+    }
     log(base + extra);
     return res;
   }
@@ -1274,7 +1329,7 @@ async function runBatch() {
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.8.4',
+      version: '0.8.5',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {
