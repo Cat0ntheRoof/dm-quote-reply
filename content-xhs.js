@@ -24,17 +24,29 @@
 
   const P = {
     name: 'xhs',
+    // 新版网页私信（www.xiaohongshu.com/chat）：消息行是带 data-message-id 的 .chat-item，
+    // 列表容器 .xhs-im-msg-list；旧版/私信通仍保留 .im-msg-item 等候选做降级
     msgSelectors: [
+      '.xhs-im-msg-list .chat-item',
+      '.chat-item',
+      '.xhs-im-bubble__large-expression',
       '.im-msg-item',
       '[class*="im-msg-item"]',
       '[class*="msg-item" i]',
       '[class*="message-item" i]',
-      '[class*="MessageItem" i]',
     ],
-    content: ['.text-message', '[class*="text-message"]', '.msg-content', '[class*="msg-content"]'],
+    content: [
+      '[class*="chat-item__content--"]',
+      '.xhs-im-bubble',
+      '.text-message', '[class*="text-message"]',
+      '.msg-content', '[class*="msg-content"]',
+    ],
     editor: [
       '#jarvis-reply-textarea',
       'textarea.reply-textarea',
+      '.xhs-im-input textarea',
+      '[class*="xhs-im-input"] textarea',
+      '[class*="xhs-im-input"] [contenteditable="true"]',
       'textarea[placeholder*="发送信息"]',
       'textarea[placeholder*="回车键"]',
       'textarea[placeholder*="回复"]',
@@ -43,6 +55,8 @@
     ],
     sendBtn: [
       '.send_btn',
+      '.xhs-im-input [class*="send"]',
+      '[class*="xhs-im-input"] button',
       'button.d-button',
       'button.d-button-small',
       '.chat-send-btn',
@@ -51,14 +65,22 @@
       'button[class*="send" i]',
     ],
     chatTitle: [
+      '.xhs-im-chat-window__header-name',
+      '.xhs-im-chat-window__header-avatar[alt]',
       '.im-header .nick-name',
       '.chat-header .nick-name',
       '[class*="chat-header"] [class*="nick"]',
       '[class*="im-header"] [class*="name"]',
       '.sx-contact-item.active .nick-name',
     ],
-    // 排除左侧会话列表：它们也带 .content 之类的类名，容易被误当成消息
-    notMessage: ['.sx-contact-item', '.chat-list-box', '[class*="contact-item"]', '[class*="session-item" i]'],
+    // 排除左侧会话列表、时间分割线、加载提示等非消息节点
+    notMessage: [
+      '.sx-contact-item', '.chat-list-box', '[class*="contact-item"]', '[class*="session-item" i]',
+      '.xhs-im-msg-list__time-divider', '.xhs-im-msg-list__bottom',
+      '.xhs-im-msg-list__loading-top', '[class*="time-divider"]',
+    ],
+    // 新版列表的滚动容器（overflow-y:auto，页面自己关了 overflow-anchor 手动管锚点）
+    listScroller: '.xhs-im-msg-list',
     // 官方引用入口的文案：悬停操作条或右键菜单里长这样的就是它
     quoteWords: ['引用', '回复'],
     maxLen: 1000,          // 小红书私信单条字数上限未确认，先按 1000 兜底
@@ -145,6 +167,13 @@
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
+  // 聚焦输入框时不让浏览器顺手把滚动容器滚到输入框那里（小红书输入框在列表下方）
+  function focusNoScroll(el) {
+    if (!el) return;
+    try { el.focus({ preventScroll: true }); } catch (e) {
+      try { el.focus(); } catch (e2) { /* 忽略 */ }
+    }
+  }
   function classOf(el) {
     const c = el && el.className;
     return typeof c === 'string' ? c : '';
@@ -157,7 +186,7 @@
     const cls = `${classOf(el)} ${classOf(el.parentElement)}`;
     if (/system|notice|divider|separator|time-tip|tip-line/i.test(cls)) return false;  // 系统提示、时间分割线
     const r = el.getBoundingClientRect();
-    if (!(r.width > 40 && r.height > 16 && r.height < 600)) return false;
+    if (!(r.width > 40 && r.height > 16 && r.height < 2000)) return false;
     const imgs = el.querySelectorAll('img').length;
     const text = (el.innerText || '').trim();
     // 小红书自己发的消息可能没有头像，所以不能要求一定有 img
@@ -237,10 +266,12 @@
     return getBoxes().find((b) => b === target || b.contains(target)) || null;
   }
 
-  /* 方向判断：小红书私信通用 .right / .left 区分自己和对方；
-   * 认不出时退到类名关键字，再认不出看头像在左还是在右 */
+  /* 方向判断：新版网页私信看 .chat-item__content--right / --left（.chat-item__bubble--me/other），
+   * 旧版看 .right / .left；再认不出退到类名关键字，最后看头像在左还是在右 */
   function isMine(box) {
     if (!box) return false;
+    if (box.querySelector('[class*="chat-item__content--right"], [class*="chat-item__bubble--me"]')) return true;
+    if (box.querySelector('[class*="chat-item__content--left"], [class*="chat-item__bubble--other"]')) return false;
     if (box.querySelector('.right') || box.classList.contains('right')) return true;
     if (box.querySelector('.left') || box.classList.contains('left')) return false;
     let cls = classOf(box);
@@ -326,26 +357,39 @@
     }
     return null;
   }
+  // 新版列表容器：.xhs-im-msg-list（overflow-y:auto，页面自己关了 overflow-anchor 手动管锚点）
+  function xhsListEl() {
+    const el = document.querySelector(P.listScroller);
+    if (el && (el.scrollHeight > el.clientHeight + 1 || el.scrollTop > 0)) return el;
+    return null;
+  }
   function scrollerCandidates() {
-    const box = getBoxes()[0];
     const out = [];
+    const push = (el) => {
+      if (!el || out.some((o) => o.el === el)) return;
+      const range = el.scrollHeight - el.clientHeight;
+      if (range <= 0 && el.scrollTop <= 0) return;
+      out.push({ el, cls: classOf(el) || el.tagName, overflowY: getComputedStyle(el).overflowY, range, top: el.scrollTop });
+    };
+    // 1) 明确的列表容器排最前（即使行被中间层包着也一定在候选里）
+    push(xhsListEl());
+    // 2) 从第一条消息往上找所有可滚动祖先
+    const box = getBoxes()[0];
     let el = box ? box.parentElement : null;
     while (el && el !== document.documentElement) {
-      const range = el.scrollHeight - el.clientHeight;
-      if (range > 0 || el.scrollTop > 0) {
-        out.push({ el, cls: classOf(el) || el.tagName, overflowY: getComputedStyle(el).overflowY, range, top: el.scrollTop });
-      }
+      push(el);
       el = el.parentElement;
     }
+    // 3) 页面本身
     const page = document.scrollingElement;
-    if (page && page.scrollHeight > page.clientHeight + 1) {
-      out.push({ el: page, cls: 'page', overflowY: 'page', range: page.scrollHeight - page.clientHeight, top: page.scrollTop });
-    }
+    if (page && page.scrollHeight > page.clientHeight + 1) push(page);
     return out;
   }
   function chatScroller() {
+    const list = xhsListEl();
     const cands = scrollerCandidates();
-    if (!cands.length) return null;
+    if (!cands.length) return list;
+    if (list && cands.some((c) => c.el === list)) return list;
     return cands.reduce((a, b) => (b.range > a.range ? b : a)).el;
   }
 
@@ -644,7 +688,7 @@
   function writeText(text) {
     const editor = findEditor();
     if (!editor) return false;
-    editor.focus();
+    focusNoScroll(editor);
     if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
       // 小红书输入框是 Vue 受控组件：必须走原型 setter，再补一串事件让 Vue 感知变化
       const proto = editor.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -683,7 +727,7 @@
     const cur = clean(editorValue(editor));
     const text = cur ? `${cur}\n${quoteWithBreak(info)}` : quoteWithBreak(info);
     if (!writeText(text)) return { ok: false, reason: 'editor' };
-    editor.focus();
+    focusNoScroll(editor);
     placeCaretEnd(editor);
     return { ok: true };
   }
@@ -735,12 +779,14 @@
     ownCount: 0,
     scrollers: [],
     anchor: null,
+    anchorKey: '',        // 锚点消息的 key：虚拟列表重绘换掉节点时靠它找回同一条消息
     anchorTop: 0,
     inner: null,
     raf: 0,
     timer: 0,
     listeners: [],
     log: [],
+    lastStart: null,      // 最近一次 pinStart 的判定依据（诊断用）
   };
   const PIN_REASON = { user: '你主动滚动了', timeout: '超时', jump: '回到最新', restart: '重新锁定', collect: '加载更早的消息', batch: '批量发送' };
 
@@ -768,6 +814,9 @@
     return changed;
   }
   function primaryScroller() {
+    // 有 .xhs-im-msg-list 就以它为准
+    const list = PIN.scrollers.find((s) => s.el.isConnected && s.el.matches && s.el.matches(P.listScroller));
+    if (list) return list;
     let best = null;
     PIN.scrollers.forEach((s) => {
       if (!s.el.isConnected) return;
@@ -777,9 +826,28 @@
     return best ? best.s : null;
   }
 
+  // 列表被页面重建（节点被替换）时，把锁定的容器重新挂到新节点上
+  function pinRefreshScrollers() {
+    let changed = false;
+    scrollerCandidates().forEach((c) => {
+      let s = PIN.scrollers.find((x) => x.el === c.el);
+      if (!s) {
+        s = PIN.scrollers.find((x) => !x.el.isConnected && x.cls === c.cls);
+        if (s) { s.el = c.el; s.top = c.top; changed = true; }
+        else { PIN.scrollers.push({ el: c.el, cls: c.cls, top: c.top }); changed = true; }
+      }
+      c.el.setAttribute('data-dqr-pin-scroller', '1');
+      c.el.classList.add('dqr-no-smooth');
+    });
+    if (changed) pinLog('scroller-refresh', { scrollers: PIN.scrollers.map((x) => `${x.cls}@${Math.round(x.top)}`) });
+    return changed;
+  }
+
   function pinTick() {
     if (!PIN.active) return;
     let jumped = false;
+    // 少见的：列表节点被整块替换，重新挂一下，别让锁定落空
+    if (PIN.scrollers.some((s) => !s.el.isConnected)) pinRefreshScrollers();
     PIN.scrollers.forEach((s) => {
       if (!s.el.isConnected) return;
       const cur = s.el.scrollTop;
@@ -793,13 +861,21 @@
       pinStop('timeout');
       return;
     }
-    const a = PIN.anchor;
-    if (!a) return;
-    if (!a.isConnected) {
-      PIN.anchor = null;
-      PIN.inner = null;
-      pinLog('anchor-gone', {});
-      return;
+    let a = PIN.anchor;
+    if (!a || !a.isConnected) {
+      // 虚拟列表重绘会换掉行节点：按消息 id 找回同一条消息继续当锚点
+      a = PIN.anchorKey ? (getBoxes().find((b) => boxKey(b) === PIN.anchorKey) || null) : null;
+      if (a) {
+        PIN.anchor = a;
+        PIN.anchorTop = a.getBoundingClientRect().top;
+        PIN.inner = innerStyleOf(a);
+        pinLog('anchor-relink', {});
+      } else {
+        if (PIN.anchor) pinLog('anchor-gone', {});
+        PIN.anchor = null;
+        PIN.inner = null;
+        return;
+      }
     }
     const d = a.getBoundingClientRect().top - PIN.anchorTop;
     if (Math.abs(d) <= 1) return;
@@ -823,6 +899,10 @@
     pinStop('restart');
     const cands = scrollerCandidates();
     const away = cands.some((c) => c.range - c.top > CFG.bottomThreshold);
+    PIN.lastStart = {
+      at: Date.now(), away,
+      cands: cands.map((c) => `${c.cls}@${Math.round(c.top)}/${Math.round(c.range)}`),
+    };
     if (!away) {
       log('当前已在底部，不需要保持位置');
       return false;
@@ -834,6 +914,7 @@
     PIN.ownCount = ownBoxes().length;
     PIN.scrollers = cands.map((c) => ({ el: c.el, cls: c.cls, top: c.top }));
     PIN.anchor = box && box.isConnected ? box : getBoxes()[0];
+    PIN.anchorKey = PIN.anchor ? boxKey(PIN.anchor) : '';
     PIN.anchorTop = PIN.anchor ? PIN.anchor.getBoundingClientRect().top : 0;
     PIN.inner = innerStyleOf(PIN.anchor);
     PIN.log = [];
@@ -966,7 +1047,7 @@
     if (res.ok) {
       const editor = findEditor();
       if (editor) {
-        editor.focus();
+        focusNoScroll(editor);
         placeCaretEnd(editor);
       }
       log('已进入官方引用回复，直接输入即可');
@@ -1331,7 +1412,7 @@
     const editor = findEditor();
     const btn = findSendBtn();
     return {
-      version: '0.8.2',
+      version: '0.8.3',
       platform: 'xhs',
       url: location.href,
       chatTitle: getChatTitle(),
@@ -1343,7 +1424,12 @@
         sendBtn: btn ? { tag: btn.tagName, cls: classOf(btn), text: clean(btn.textContent).slice(0, 20) } : null,
         scrollers: scrollerCandidates().map((c) => ({ cls: c.cls, overflowY: c.overflowY, range: Math.round(c.range), top: Math.round(c.top) })),
       },
-      pin: { active: PIN.active, log: PIN.log.slice(-40) },
+      pin: {
+        active: PIN.active,
+        log: PIN.log.slice(-40),
+        lastStart: PIN.lastStart,
+        locked: PIN.scrollers.map((s) => ({ cls: s.cls, top: Math.round(s.top), connected: s.el.isConnected })),
+      },
       // 官方引用：每次尝试的记录（怎么触发的、有没有出现引用预览、页面上有哪些候选文案）
       quote: {
         words: P.quoteWords,

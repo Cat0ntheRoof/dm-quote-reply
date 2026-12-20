@@ -1021,7 +1021,7 @@
     const editor = findEditor();
     const btn = findSendBtn();
     return {
-      version: '0.8.2',
+      version: '0.8.3',
       platform: 'bili',
       url: location.href,
       chatTitle: getChatTitle(),
