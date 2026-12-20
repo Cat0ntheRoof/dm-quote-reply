@@ -207,7 +207,8 @@
     const list = pool.length ? pool : CFG.reactions.slice();
     return list[Math.floor(Math.random() * list.length)];
   }
-  // 菜单里文字 / alt / title / aria-label 正好是这个 emoji 的可点击元素；优先最小的那个
+  // 菜单里文字 / alt / title / aria-label 是这个 emoji 的可点击元素；优先最小的那个
+  // 有的实现会在 emoji 后面跟个短标签（如 "😍 喜欢"），所以也接受"以 emoji 开头且后缀很短"
   function findReactionButton(emoji) {
     const want = normEmoji(emoji);
     let best = null;
@@ -218,12 +219,49 @@
       const r = visibleRect(el);
       if (!r || r.width > 96 || r.height > 96) return;
       const cands = [el.innerText, el.textContent, el.getAttribute('alt'), el.getAttribute('title'), el.getAttribute('aria-label')];
-      const hit = cands.some((s) => s && normEmoji(s) === want);
+      const hit = cands.some((s) => {
+        if (!s) return false;
+        const n = normEmoji(s).replace(/\s+/g, '');
+        if (!n) return false;
+        if (n === want) return true;
+        return n.startsWith(want) && n.length - want.length <= 3;
+      });
       if (!hit) return;
       const area = r.width * r.height;
       if (area < bestArea) { best = el; bestArea = area; }
     });
     return best;
+  }
+  // 兜底：如果菜单里那排表情是按图片渲染的（无文字/alt），按"菜单里一排只含图标的小方块"的
+  // 位置顺序对应（抖音菜单实测顺序：❤️ 😍 🤗 🙏 🌹 …）。只在文案匹配完全失败时用。
+  const REACTION_ORDER = ['❤️', '😍', '🤗', '🙏', '🌹'];
+  function findReactionByOrder(emoji) {
+    const idx = REACTION_ORDER.findIndex((e) => normEmoji(e) === normEmoji(emoji));
+    if (idx < 0) return null;
+    const item = document.querySelector(SEL.menuItem);
+    if (!item) return null;
+    const root = item.closest('[class*="Pop"]') || item.parentElement;
+    if (!root) return null;
+    const groups = new Map();
+    Array.from(root.querySelectorAll('div, span, button, li, img')).forEach((el) => {
+      if (el.closest('#dqr-panel, #dqr-hover-btn, #dqr-launcher')) return;
+      const r = visibleRect(el);
+      if (!r || r.width < 20 || r.width > 64 || r.height < 20 || r.height > 64) return;
+      if (Math.abs(r.width - r.height) > 18) return;
+      // 只要"没有文字"的纯图标元素，避免选中带"回复/删除"等字样的操作按钮
+      if (clean(el.innerText || el.textContent)) return;
+      const p = el.parentElement;
+      if (!p) return;
+      if (!groups.has(p)) groups.set(p, []);
+      groups.get(p).push({ el, r });
+    });
+    for (const list of groups.values()) {
+      if (list.length < 4) continue;
+      const sorted = list.slice().sort((a, b) => a.r.left - b.r.left);
+      const row = sorted.filter((x) => Math.abs(x.r.top - sorted[0].r.top) < 12);
+      if (row.length >= 4 && row[idx]) return row[idx].el;
+    }
+    return null;
   }
   // 诊断用：画面里像表情回应按钮的小元素都收集一下（菜单打开时能看出页面实际用的是什么标签/emoji）
   function visibleEmojiCandidates() {
@@ -248,10 +286,21 @@
   // 这条消息附近出现了几个该 emoji（用来确认回应是否挂上：消息原文本身带 emoji 时用前后差值判断）
   function reactionCount(box, emoji) {
     const want = normEmoji(emoji);
-    const scope = box.parentElement || box;
-    const text = normEmoji(scope.innerText || scope.textContent || '');
     if (!want) return 0;
+    // 回应标签可能挂在消息气泡外面、行容器里，往上多看两层
+    let scope = box;
+    for (let i = 0; i < 2 && scope.parentElement; i++) scope = scope.parentElement;
+    const text = normEmoji(scope.innerText || scope.textContent || '');
     return text.split(want).length - 1;
+  }
+  // 加完表情回应/引用触发后，消息节点可能被重新渲染：按 key 找回当前还挂在页面上的同一条消息
+  function liveBoxOf(box, key) {
+    if (box && box.isConnected) return box;
+    if (key) {
+      const hit = getBoxes().find((b) => boxKey(b) === key);
+      if (hit) return hit;
+    }
+    return null;
   }
   // 加了表情回应后消息内容变了（签名会变），把已收集记录里的签名同步一下，避免批量时误判成不同消息
   function refreshStoredSig(box) {
@@ -261,11 +310,21 @@
       if (idx !== undefined) COLLECT.items[idx].sig = itemSig(box);
     } catch (e) { /* 忽略 */ }
   }
-  async function addReaction(box) {
+  // 菜单容器的一小段 HTML，诊断用（看页面到底怎么渲染这排表情）
+  function menuHtmlSnippet() {
+    const item = document.querySelector(SEL.menuItem);
+    const pop = item ? (item.parentElement || item) : null;
+    return pop ? pop.outerHTML.slice(0, 1500) : '';
+  }
+  async function addReaction(box, key) {
     if (!CFG.reactionEnabled) return { ok: false, reason: 'off' };
-    if (!box || !box.isConnected) return { ok: false, reason: 'box' };
+    const live = liveBoxOf(box, key);
+    if (!live) return { ok: false, reason: 'box' };
+    box = live;
     const emoji = pickReaction();
     const before = reactionCount(box, emoji);
+    closeMenu();                     // 万一还有别的菜单开着，先关掉
+    await sleep(60);
     await openContextMenu(box);
     let btn = null;
     const end = Date.now() + 1500;
@@ -274,24 +333,30 @@
       if (btn) break;
       await sleep(60);
     }
+    if (!btn) btn = findReactionByOrder(emoji);   // 表情是图片渲染时的兜底
     if (!btn) {
       const texts = listMenuTexts();
       const emojis = visibleEmojiCandidates();
+      const html = menuHtmlSnippet();
       closeMenu();
-      return { ok: false, reason: 'menu', emoji, menuTexts: texts, emojis };
+      return { ok: false, reason: 'menu', emoji, menuTexts: texts, emojis, menuHtml: html };
     }
     clickElement(btn);
     await sleep(300);
     const after = reactionCount(box, emoji);
     const ok = after > before;
+    const html = ok ? '' : menuHtmlSnippet();
+    const stillOpen = Array.from(document.querySelectorAll(SEL.menuItem))
+      .some((n) => n.getBoundingClientRect().width > 0);
+    if (stillOpen) closeMenu();      // 菜单还开着就收掉，后续引用要干净状态
     if (ok) {
       CFG.lastReaction = emoji;
       saveConfig();
       refreshStoredSig(box);
     } else {
-      closeMenu();
+      return { ok: false, reason: 'unverified', emoji, before, after, menuHtml: html };
     }
-    return { ok, reason: ok ? '' : 'unverified', emoji, before, after };
+    return { ok: true, reason: '', emoji, before, after };
   }
 
   /* ---------------- 写入与发送 ---------------- */
@@ -628,7 +693,15 @@ async function writeText(text) {
     const o = opts || {};
     const before = refPreviewSnapshot();
     pinStart(box);
-    const res = await quoteMessage(box);
+    const key = boxKey(box);
+    // 先点表情回应（此时还是普通消息的右键菜单），再触发引用：
+    // 引用进入"回复中"状态后菜单内容可能变化、消息节点也可能重渲染，放在后面容易点不到
+    let rx = null;
+    if (o.reaction !== false) {
+      rx = await addReaction(box, key);
+    }
+    const live = liveBoxOf(box, key) || box;
+    const res = await quoteMessage(live);
     const after = refPreviewSnapshot();
     const record = {
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
@@ -638,25 +711,19 @@ async function writeText(text) {
       refAfter: after.count,
       refClasses: after.classes,
       held: PIN.active,
+      reaction: rx,
     };
+    state.diag.tests.push(record);
+    if (state.diag.tests.length > 10) state.diag.tests.shift();
     if (!res.ok) {
-      state.diag.tests.push(record);
-      if (state.diag.tests.length > 10) state.diag.tests.shift();
       log(`未找到"回复"菜单项，菜单内容：${record.menuTexts.join(' / ') || '空'}`);
       return res;
     }
-    // 引用成功后顺手给这条消息点一个表情回应（测试引用时不点）
-    let rx = null;
-    if (o.reaction !== false) {
-      rx = await addReaction(box);
-      record.reaction = rx;
-    }
-    state.diag.tests.push(record);
-    if (state.diag.tests.length > 10) state.diag.tests.shift();
     const editor = findEditor();
     if (editor) editor.focus();
     const base = after.count > before.count ? '已进入引用回复，可以直接输入' : '已点击"回复"，但没检测到引用预览，请看诊断';
-    const extra = rx ? (rx.ok ? `，已给原消息点了 ${rx.emoji}` : `，表情回应没加上（${rx.reason}）`) : '';
+    let extra = '';
+    if (rx && rx.reason !== 'off') extra = rx.ok ? `，已给原消息点了 ${rx.emoji}` : `，表情回应没加上（${rx.reason}）`;
     log(base + extra);
     return res;
   }
@@ -1127,16 +1194,17 @@ async function runBatch() {
         bump('fail:notfound');
         continue;
       }
-      const q = await quoteMessage(row.item.box);
+      // 先点表情回应，再触发引用（引用状态下右键菜单可能变化、消息节点可能重渲染）；加不上不影响发送
+      const rx = await addReaction(row.item.box, row.item.key);
+      entry.reaction = rx.ok ? rx.emoji : { fail: rx.reason, emoji: rx.emoji };
+      const quoteTarget = liveBoxOf(row.item.box, row.item.key) || row.item.box;
+      const q = await quoteMessage(quoteTarget);
       entry.quote = q.ok ? 'ok' : { fail: q.reason, menuTexts: q.menuTexts };
       if (!q.ok) {
         setRowStatus(row, 'fail:menu');
         bump('fail:menu');
         continue;
       }
-      // 引用成功后给原消息点一个表情回应；加不上不影响这条回复的发送
-      const rx = await addReaction(row.item.box);
-      entry.reaction = rx.ok ? rx.emoji : { fail: rx.reason, emoji: rx.emoji };
       await sleep(350);
       const w = await writeText(clean(row.reply));
       entry.write = w.ok ? 'ok' : w.reason;
@@ -1206,7 +1274,7 @@ async function runBatch() {
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.8.3',
+      version: '0.8.4',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {
