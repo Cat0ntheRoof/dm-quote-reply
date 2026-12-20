@@ -26,6 +26,9 @@
     autoLoad: true,          // 打开面板时自动加载更早的消息
     holdAfterSendMs: 6000,   // 检测到新消息后继续锁定这么久
     holdMaxMs: 180000,       // 单次锁定最长时长
+    reactionEnabled: true,   // 引用时顺便给被引用的消息点一个表情回应
+    reactions: ['❤️', '😍', '🙏', '🌹'],   // 只从这几个积极的里面挑
+    lastReaction: '',        // 上次用过的，下一次排除它，保证不连续重复
     storeKey: 'dqr-config-v1',
   };
 
@@ -66,11 +69,19 @@
       if (Number.isFinite(saved.minGapMs)) CFG.minGapMs = saved.minGapMs;
       if (Number.isFinite(saved.maxGapMs)) CFG.maxGapMs = saved.maxGapMs;
       if (typeof saved.autoLoad === 'boolean') CFG.autoLoad = saved.autoLoad;
+      if (typeof saved.reactionEnabled === 'boolean') CFG.reactionEnabled = saved.reactionEnabled;
+      if (typeof saved.lastReaction === 'string') CFG.lastReaction = saved.lastReaction;
     } catch (e) { /* 忽略 */ }
   }
   function saveConfig() {
     try {
-      localStorage.setItem(CFG.storeKey, JSON.stringify({ minGapMs: CFG.minGapMs, maxGapMs: CFG.maxGapMs, autoLoad: CFG.autoLoad }));
+      localStorage.setItem(CFG.storeKey, JSON.stringify({
+        minGapMs: CFG.minGapMs,
+        maxGapMs: CFG.maxGapMs,
+        autoLoad: CFG.autoLoad,
+        reactionEnabled: CFG.reactionEnabled,
+        lastReaction: CFG.lastReaction,
+      }));
     } catch (e) { /* 忽略 */ }
   }
 
@@ -178,6 +189,109 @@
     item.click();
     await sleep(250);
     return { ok: true };
+  }
+
+  /* ---------------- 表情回应：引用时顺手给原消息点一个 ----------------
+   * 抖音右键菜单第二排是表情回应（❤️ 😍 🤗 🙏 🌹 …），点一个就挂到消息上。
+   * 我们的做法：引用触发之后，再右键一次这条消息，按选好的 emoji 点对应按钮。
+   * 可选范围固定为 CFG.reactions（只用积极的），随机且不与上一次重复。 */
+  const EMOJI_MARKS = /[\uFE0E\uFE0F\u200D]/g;
+  const normEmoji = (s) => String(s || '').replace(EMOJI_MARKS, '').trim();
+  function visibleRect(el) {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? r : null;
+  }
+  function pickReaction() {
+    const last = normEmoji(CFG.lastReaction);
+    const pool = CFG.reactions.filter((e) => normEmoji(e) !== last);
+    const list = pool.length ? pool : CFG.reactions.slice();
+    return list[Math.floor(Math.random() * list.length)];
+  }
+  // 菜单里文字 / alt / title / aria-label 正好是这个 emoji 的可点击元素；优先最小的那个
+  function findReactionButton(emoji) {
+    const want = normEmoji(emoji);
+    let best = null;
+    let bestArea = Infinity;
+    Array.from(document.querySelectorAll('div, span, button, img, li, a')).forEach((el) => {
+      if (el.closest('#dqr-panel, #dqr-hover-btn, #dqr-launcher')) return;
+      if (el.closest(SEL.msgBox)) return;            // 不要点到消息上已有的回应小标签
+      const r = visibleRect(el);
+      if (!r || r.width > 96 || r.height > 96) return;
+      const cands = [el.innerText, el.textContent, el.getAttribute('alt'), el.getAttribute('title'), el.getAttribute('aria-label')];
+      const hit = cands.some((s) => s && normEmoji(s) === want);
+      if (!hit) return;
+      const area = r.width * r.height;
+      if (area < bestArea) { best = el; bestArea = area; }
+    });
+    return best;
+  }
+  // 诊断用：画面里像表情回应按钮的小元素都收集一下（菜单打开时能看出页面实际用的是什么标签/emoji）
+  function visibleEmojiCandidates() {
+    const out = new Set();
+    Array.from(document.querySelectorAll('div, span, button, img, li, a')).forEach((el) => {
+      if (el.closest('#dqr-panel, #dqr-hover-btn, #dqr-launcher') || el.closest(SEL.msgBox)) return;
+      const r = visibleRect(el);
+      if (!r || r.width > 96 || r.height > 96) return;
+      const t = clean(el.innerText || el.textContent || el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('aria-label') || '');
+      if (t && t.length <= 4 && /\p{Extended_Pictographic}/u.test(t)) out.add(t);
+    });
+    return Array.from(out).slice(0, 30);
+  }
+  function clickElement(el) {
+    const r = el.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    ['mousedown', 'mouseup', 'click'].forEach((type) => {
+      try { el.dispatchEvent(new MouseEvent(type, opts)); } catch (e) { /* 忽略 */ }
+    });
+    try { el.click(); } catch (e) { /* 忽略 */ }
+  }
+  // 这条消息附近出现了几个该 emoji（用来确认回应是否挂上：消息原文本身带 emoji 时用前后差值判断）
+  function reactionCount(box, emoji) {
+    const want = normEmoji(emoji);
+    const scope = box.parentElement || box;
+    const text = normEmoji(scope.innerText || scope.textContent || '');
+    if (!want) return 0;
+    return text.split(want).length - 1;
+  }
+  // 加了表情回应后消息内容变了（签名会变），把已收集记录里的签名同步一下，避免批量时误判成不同消息
+  function refreshStoredSig(box) {
+    try {
+      const key = boxKey(box);
+      const idx = COLLECT.index.get(key);
+      if (idx !== undefined) COLLECT.items[idx].sig = itemSig(box);
+    } catch (e) { /* 忽略 */ }
+  }
+  async function addReaction(box) {
+    if (!CFG.reactionEnabled) return { ok: false, reason: 'off' };
+    if (!box || !box.isConnected) return { ok: false, reason: 'box' };
+    const emoji = pickReaction();
+    const before = reactionCount(box, emoji);
+    await openContextMenu(box);
+    let btn = null;
+    const end = Date.now() + 1500;
+    while (Date.now() < end) {
+      btn = findReactionButton(emoji);
+      if (btn) break;
+      await sleep(60);
+    }
+    if (!btn) {
+      const texts = listMenuTexts();
+      const emojis = visibleEmojiCandidates();
+      closeMenu();
+      return { ok: false, reason: 'menu', emoji, menuTexts: texts, emojis };
+    }
+    clickElement(btn);
+    await sleep(300);
+    const after = reactionCount(box, emoji);
+    const ok = after > before;
+    if (ok) {
+      CFG.lastReaction = emoji;
+      saveConfig();
+      refreshStoredSig(box);
+    } else {
+      closeMenu();
+    }
+    return { ok, reason: ok ? '' : 'unverified', emoji, before, after };
   }
 
   /* ---------------- 写入与发送 ---------------- */
@@ -510,7 +624,8 @@ async function writeText(text) {
     if (to && (to === hoverBtn || state.hoverBox.contains(to))) return;
     scheduleHideHover();
   }
-  async function doQuote(box) {
+  async function doQuote(box, opts) {
+    const o = opts || {};
     const before = refPreviewSnapshot();
     pinStart(box);
     const res = await quoteMessage(box);
@@ -524,15 +639,25 @@ async function writeText(text) {
       refClasses: after.classes,
       held: PIN.active,
     };
-    state.diag.tests.push(record);
-    if (state.diag.tests.length > 10) state.diag.tests.shift();
     if (!res.ok) {
+      state.diag.tests.push(record);
+      if (state.diag.tests.length > 10) state.diag.tests.shift();
       log(`未找到"回复"菜单项，菜单内容：${record.menuTexts.join(' / ') || '空'}`);
       return res;
     }
+    // 引用成功后顺手给这条消息点一个表情回应（测试引用时不点）
+    let rx = null;
+    if (o.reaction !== false) {
+      rx = await addReaction(box);
+      record.reaction = rx;
+    }
+    state.diag.tests.push(record);
+    if (state.diag.tests.length > 10) state.diag.tests.shift();
     const editor = findEditor();
     if (editor) editor.focus();
-    log(after.count > before.count ? '已进入引用回复，可以直接输入' : '已点击"回复"，但没检测到引用预览，请看诊断');
+    const base = after.count > before.count ? '已进入引用回复，可以直接输入' : '已点击"回复"，但没检测到引用预览，请看诊断';
+    const extra = rx ? (rx.ok ? `，已给原消息点了 ${rx.emoji}` : `，表情回应没加上（${rx.reason}）`) : '';
+    log(base + extra);
     return res;
   }
 
@@ -612,6 +737,7 @@ async function writeText(text) {
       <div class="dqr-tools">
         <label class="dqr-check"><input type="checkbox" id="dqr-only-other" checked><span>只列对方消息</span></label>
         <label class="dqr-check"><input type="checkbox" id="dqr-auto-load"><span>自动加载更早</span></label>
+        <label class="dqr-check" title="引用时给原消息点一个积极表情，随机且不与上一次重复"><input type="checkbox" id="dqr-reaction"><span>引用时加表情回应</span></label>
         <span class="dqr-gap">间隔 <input type="number" id="dqr-gap-min" min="1" step="1"> – <input type="number" id="dqr-gap-max" min="1" step="1"> 秒</span>
       </div>
       <div class="dqr-tools dqr-tools-second">
@@ -644,6 +770,11 @@ async function writeText(text) {
     $('dqr-auto-load').checked = CFG.autoLoad;
     $('dqr-auto-load').addEventListener('change', () => {
       CFG.autoLoad = $('dqr-auto-load').checked;
+      saveConfig();
+    });
+    $('dqr-reaction').checked = CFG.reactionEnabled;
+    $('dqr-reaction').addEventListener('change', () => {
+      CFG.reactionEnabled = $('dqr-reaction').checked;
       saveConfig();
     });
     $('dqr-test').addEventListener('click', testQuote);
@@ -1003,6 +1134,9 @@ async function runBatch() {
         bump('fail:menu');
         continue;
       }
+      // 引用成功后给原消息点一个表情回应；加不上不影响这条回复的发送
+      const rx = await addReaction(row.item.box);
+      entry.reaction = rx.ok ? rx.emoji : { fail: rx.reason, emoji: rx.emoji };
       await sleep(350);
       const w = await writeText(clean(row.reply));
       entry.write = w.ok ? 'ok' : w.reason;
@@ -1072,7 +1206,7 @@ async function runBatch() {
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.8.1',
+      version: '0.8.2',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {
@@ -1091,6 +1225,13 @@ async function runBatch() {
       collect: { count: COLLECT.items.length, keyBroken: COLLECT.keyBroken, atTop: COLLECT.atTop, sampleKey: COLLECT.items.length ? COLLECT.items[COLLECT.items.length - 1].key : '' },
       menuTexts: listMenuTexts(),
       refPreview: refPreviewSnapshot(),
+      // 表情回应：开关、候选、上一次用的（用来确认不连续），以及当前画面里能点到的 emoji 候选
+      reaction: {
+        enabled: CFG.reactionEnabled,
+        pool: CFG.reactions,
+        last: CFG.lastReaction,
+        visibleCandidates: visibleEmojiCandidates(),
+      },
       tests: state.diag.tests,
       sampleMessageClasses: boxes.slice(0, 3).map((b) => String(b.className)),
       sampleMessageHtml: boxes.length ? boxes[boxes.length - 1].outerHTML.slice(0, 1200) : '',
