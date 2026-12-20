@@ -36,6 +36,7 @@
     hoverBox: null,
     hoverTimer: 0,
     autoPinOff: false,
+    emojiChoices: null,      // 面板里可选的表情清单（从页面获取后更新；默认 = 当前 CFG.reactions）
     diag: { tests: [] },
   };
 
@@ -64,6 +65,10 @@
       if (typeof saved.keepPosition === 'boolean') CFG.keepPosition = saved.keepPosition;
       if (typeof saved.reactionEnabled === 'boolean') CFG.reactionEnabled = saved.reactionEnabled;
       if (typeof saved.lastReaction === 'string') CFG.lastReaction = saved.lastReaction;
+      if (Array.isArray(saved.reactions)) {
+        const picked = saved.reactions.filter((x) => typeof x === 'string' && clean(x)).slice(0, 12);
+        if (picked.length) CFG.reactions = picked;
+      }
     } catch (e) { /* 忽略 */ }
   }
   function saveConfig() {
@@ -72,6 +77,7 @@
         hoverQuote: CFG.hoverQuote,
         keepPosition: CFG.keepPosition,
         reactionEnabled: CFG.reactionEnabled,
+        reactions: CFG.reactions,
         lastReaction: CFG.lastReaction,
       }));
     } catch (e) { /* 忽略 */ }
@@ -323,6 +329,45 @@
       if (t && t.length <= 4 && /\p{Extended_Pictographic}/u.test(t)) out.add(t);
     });
     return Array.from(out).slice(0, 30);
+  }
+  // 读页面右键菜单里的表情回应栏：返回菜单实际提供的表情列表
+  // 先按"文案 / alt / title / aria-label 能直接读到 emoji"收集；读不到（纯图标渲染）就按那一排图标的位置顺序映射到 REACTION_ORDER
+  async function fetchEmojiMenu() {
+    const boxes = getBoxes();
+    const box = boxes.find((b) => b.isConnected && !isMine(b)) || boxes.find((b) => b.isConnected);
+    if (!box) return { ok: false, reason: 'no-message', list: [] };
+    closeMenu();
+    await sleep(80);
+    await openContextMenu(box);
+    await sleep(260);
+    const root = menuRoot();
+    const list = [];
+    const push = (e) => {
+      const k = normEmoji(e);
+      if (!k || list.some((x) => normEmoji(x) === k)) return;
+      list.push(e);
+    };
+    if (root) {
+      Array.from(root.querySelectorAll('div, span, button, img, li, a')).forEach((el) => {
+        if (el.closest('#dqr-panel, #dqr-hover-btn, #dqr-launcher')) return;
+        const r = visibleRect(el);
+        if (!r || r.width < 14 || r.height < 14 || r.width > 72 || r.height > 72) return;
+        const cands = [el.innerText, el.textContent, el.getAttribute('alt'), el.getAttribute('title'), el.getAttribute('aria-label')];
+        for (const c of cands) {
+          const t = clean(c || '');
+          if (!t || t.length > 4) continue;
+          if (/[\u4e00-\u9fa5a-zA-Z]/.test(t)) continue;   // 带中文/字母的是"回复/删除"这类操作项
+          if (/\p{Extended_Pictographic}/u.test(t)) { push(t); break; }
+        }
+      });
+    }
+    let via = 'text';
+    if (!list.length) {
+      via = 'order';   // 纯图标渲染：按位置顺序映射
+      reactionRowCandidates().forEach((x, i) => { if (REACTION_ORDER[i]) push(REACTION_ORDER[i]); });
+    }
+    closeMenu();
+    return { ok: list.length > 0, reason: list.length ? '' : 'menu', list, via: list.length ? via : 'none' };
   }
   function clickElement(el) {
     const r = el.getBoundingClientRect();
@@ -825,7 +870,15 @@
         <div class="dqr-sec-title">功能开关</div>
         ${featHtml('dqr-sw-hover', '悬停显示「引用」按钮', '鼠标停在消息上时，右侧出现「引用」胶囊')}
         ${featHtml('dqr-sw-pin', '引用后停在原地', '发送后不自动滚到底部，可点「回到最新」返回')}
-        ${featHtml('dqr-sw-reaction', '引用时自动加表情回应', '❤️ 😍 🙏 🌹 随机挑一个，不与上一次重复')}
+        ${featHtml('dqr-sw-reaction', '引用时自动加表情回应', '从下面勾选的表情里随机挑一个，不与上一次重复')}
+        <div class="dqr-emoji">
+          <div class="dqr-emoji-head">
+            <span class="dqr-emoji-label">可选表情（点选 / 取消）</span>
+            <button type="button" class="dqr-emoji-fetch" id="dqr-emoji-fetch">获取页面表情列表</button>
+          </div>
+          <div class="dqr-emoji-chips" id="dqr-emoji-chips"></div>
+          <div class="dqr-emoji-hint" id="dqr-emoji-hint"></div>
+        </div>
       </div>
       <div class="dqr-sec">
         <div class="dqr-sec-title">直达私信</div>
@@ -867,6 +920,61 @@
       if (!on && PIN.active) pinStop('restart');
     });
     bindSwitch('dqr-sw-reaction', 'reactionEnabled', '引用时自动加表情回应');
+
+    // ---- 表情列表自定义（仅抖音）：从页面菜单获取列表，再勾选要用的 ----
+    const chipsEl = $('dqr-emoji-chips');
+    const hintEl = $('dqr-emoji-hint');
+    const setHint = (t) => { if (hintEl) hintEl.textContent = t || ''; };
+    const inPool = (e) => CFG.reactions.some((x) => normEmoji(x) === normEmoji(e));
+    const renderEmojiChips = () => {
+      if (!chipsEl) return;
+      chipsEl.innerHTML = '';
+      const choices = state.emojiChoices && state.emojiChoices.length ? state.emojiChoices : CFG.reactions;
+      const all = choices.slice();
+      CFG.reactions.forEach((e) => {
+        if (!all.some((x) => normEmoji(x) === normEmoji(e))) all.push(e);
+      });
+      all.forEach((e) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'dqr-emoji-chip' + (inPool(e) ? ' on' : '');
+        b.textContent = e;
+        b.title = inPool(e) ? '已选，点击取消' : '点击加入';
+        b.addEventListener('click', () => {
+          setHint('');
+          const k = normEmoji(e);
+          if (inPool(e)) {
+            if (CFG.reactions.length <= 1) { setHint('至少保留一个表情'); return; }
+            CFG.reactions = CFG.reactions.filter((x) => normEmoji(x) !== k);
+          } else {
+            CFG.reactions = CFG.reactions.concat([e]);
+          }
+          saveConfig();
+          renderEmojiChips();
+          log(`表情回应可选：${CFG.reactions.join(' ')}`);
+        });
+        chipsEl.appendChild(b);
+      });
+    };
+    renderEmojiChips();
+    const fetchBtn = $('dqr-emoji-fetch');
+    if (fetchBtn) {
+      fetchBtn.addEventListener('click', async () => {
+        setHint('正在读取页面右键菜单里的表情…');
+        fetchBtn.disabled = true;
+        const res = await fetchEmojiMenu();
+        fetchBtn.disabled = false;
+        if (res && res.ok) {
+          state.emojiChoices = res.list.slice();
+          renderEmojiChips();
+          setHint(`已获取 ${res.list.length} 个表情（${res.via === 'order' ? '按页面图标顺序识别' : '从页面文案识别'}），点选要用的`);
+        } else {
+          setHint(res && res.reason === 'no-message'
+            ? '当前页面没有消息，先打开一个会话再试'
+            : '没在右键菜单里找到表情回应栏（群聊可能没有）');
+        }
+      });
+    }
     return el;
   }
 
@@ -896,7 +1004,7 @@
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.9.0',
+      version: '0.9.1',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {
