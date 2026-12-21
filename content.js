@@ -181,11 +181,11 @@
     return null;
   }
   async function waitForMenuItem(name, timeout) {
-    const end = Date.now() + (timeout || 1500);
+    const end = Date.now() + (timeout || 1200);
     while (Date.now() < end) {
       const item = findMenuItem(name);
       if (item) return item;
-      await sleep(60);
+      await sleep(30);
     }
     return null;
   }
@@ -202,7 +202,7 @@
       return { ok: false, reason: 'menu', menuTexts: texts };
     }
     item.click();
-    await sleep(250);
+    await sleep(200);
     return { ok: true };
   }
 
@@ -423,6 +423,26 @@
     const root = menuRoot();
     return root ? root.outerHTML.slice(0, 4000) : '';
   }
+  // 点完表情回应后立刻放行后续引用，不去阻塞等"确认"：
+  // 确认结果在后台慢慢看（回应标签常常是图标/异步渲染，等它只会白等 1 秒多），只回填到诊断记录里
+  function verifyReactionLater(box, key, emoji, before, rx) {
+    const t0 = Date.now();
+    const tick = () => {
+      const cur = liveBoxOf(box, key) || box;
+      if (cur && cur.isConnected && reactionGrown(cur, emoji, before)) {
+        rx.verified = true;
+        rx.after = reactionBaseline(cur, emoji);
+        return;
+      }
+      if (Date.now() - t0 > 1600) {
+        rx.verified = false;
+        rx.after = cur && cur.isConnected ? reactionBaseline(cur, emoji) : null;
+        return;
+      }
+      setTimeout(tick, 130);
+    };
+    setTimeout(tick, 130);
+  }
   async function addReaction(box, key) {
     if (!CFG.reactionEnabled) return { ok: false, reason: 'off' };
     const live = liveBoxOf(box, key);
@@ -431,14 +451,14 @@
     const emoji = pickReaction();
     const before = reactionBaseline(box, emoji);
     closeMenu();                     // 万一还有别的菜单开着，先关掉
-    await sleep(60);
+    await sleep(20);
     await openContextMenu(box);
     let btn = null;
-    const end = Date.now() + 1500;
+    const end = Date.now() + 700;
     while (Date.now() < end) {
       btn = findReactionButton(emoji);
       if (btn) break;
-      await sleep(60);
+      await sleep(30);
     }
     let row = [];
     if (!btn) {
@@ -461,24 +481,16 @@
       };
     }
     clickElement(btn);
-    // 确认：最多等 1.2 秒，看页面里这个 emoji（文字或 alt/title/aria-label）有没有多出来
-    // 回应标签可能是异步渲染的，也可能不是文字而是图标，所以给足时间并看两类信号
-    let ok = false;
-    const confirmEnd = Date.now() + 1200;
-    while (Date.now() < confirmEnd) {
-      if (reactionGrown(box, emoji, before)) { ok = true; break; }
-      await sleep(100);
-    }
-    const html = ok ? '' : menuHtmlSnippet();
-    const stillOpen = Array.from(document.querySelectorAll(SEL.menuItem))
-      .some((n) => n.getBoundingClientRect().width > 0);
-    if (stillOpen) closeMenu();      // 菜单还开着就收掉，后续引用要干净状态
     // 只要点过就记下这次用的 emoji：即使没确认到标签，也保证下一次不重复
     CFG.lastReaction = emoji;
     saveConfig();
-    const after = reactionBaseline(box, emoji);
-    if (ok) return { ok: true, reason: '', emoji, before, after };
-    return { ok: false, reason: 'unverified', emoji, before, after, menuHtml: html };
+    const rx = { ok: true, reason: '', emoji, before, verified: null, after: null };
+    await sleep(90);                 // 给页面一点时间处理这次点击（此时不要挡着后续操作太久）
+    const stillOpen = Array.from(document.querySelectorAll(SEL.menuItem))
+      .some((n) => n.getBoundingClientRect().width > 0);
+    if (stillOpen) closeMenu();      // 菜单还开着就收掉，后续引用要干净状态
+    verifyReactionLater(box, key, emoji, before, rx);
+    return rx;
   }
 
   /* ---------------- 原地：发送后不跳到底部 ----------------
@@ -779,7 +791,7 @@
     if (rx && rx.reason !== 'off') {
       if (rx.ok) extra = `，已给原消息点了 ${rx.emoji}`;
       else if (rx.reason === 'no-reaction') extra = '，这个右键菜单里没有表情回应（群聊或该类消息可能不支持）';
-      else if (rx.reason === 'unverified') extra = `，已点 ${rx.emoji}（未确认到回应标签，不影响引用）`;
+      else if (rx.reason === 'unverified') extra = `，已点 ${rx.emoji}（未确认到回应标签）`;
       else extra = `，表情回应没加上（${rx.reason}）`;
     }
     log(base + extra);
@@ -1004,7 +1016,7 @@
     const boxes = getBoxes();
     const sc = findScrollContainer();
     return {
-      version: '0.9.1',
+      version: '0.9.2',
       url: location.href,
       chatTitle: getChatTitle(),
       counts: {

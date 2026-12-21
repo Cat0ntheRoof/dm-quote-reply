@@ -679,7 +679,7 @@
     const editor = findEditor();
     const btn = findSendBtn();
     return {
-      version: '0.9.1',
+      version: '0.9.2',
       platform: 'bili',
       url: location.href,
       chatTitle: getChatTitle(),
